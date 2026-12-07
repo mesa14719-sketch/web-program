@@ -21,12 +21,8 @@ jobs:
 
     - name: Setup Android SDK
       run: |
-        # الـ Ubuntu runner بيجي مع Android SDK مثبت، تأكد بس إن الـ ANDROID_HOME مضبوط
         echo "ANDROID_HOME=$ANDROID_HOME"
-        echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
         ls -la $ANDROID_HOME || true
-        ls -la $ANDROID_SDK_ROOT || true
-        # قبول تراخيص SDK
         yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
     - name: Create Android Project Structure
@@ -178,7 +174,6 @@ jobs:
             }
         }
         dependencyResolutionManagement {
-            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
             repositories {
                 google()
                 mavenCentral()
@@ -189,20 +184,11 @@ jobs:
         EOF
 
         # ---------- build.gradle (root) ----------
+        # بدون repositories (لأنها في settings.gradle)
         cat > build.gradle << 'EOF'
         buildscript {
-            repositories {
-                google()
-                mavenCentral()
-            }
             dependencies {
                 classpath 'com.android.tools.build:gradle:8.5.0'
-            }
-        }
-        allprojects {
-            repositories {
-                google()
-                mavenCentral()
             }
         }
         EOF
