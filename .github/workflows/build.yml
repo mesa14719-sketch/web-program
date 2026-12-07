@@ -24,6 +24,19 @@ jobs:
         echo "ANDROID_HOME=$ANDROID_HOME"
         ls $ANDROID_HOME/platforms || true
 
+    - name: Generate Debug Keystore
+      run: |
+        mkdir -p $HOME/.android
+        keytool -genkeypair -v \
+          -keystore $HOME/.android/debug.keystore \
+          -storepass android \
+          -alias androiddebugkey \
+          -keypass android \
+          -keyalg RSA \
+          -keysize 2048 \
+          -validity 10000 \
+          -dname "CN=Android Debug,O=Android,C=US"
+
     - name: Create Android Project Structure
       run: |
         mkdir -p app/src/main/java/com/bothoster/app
@@ -80,8 +93,7 @@ jobs:
                     webView.setWebChromeClient(new WebChromeClient() {
                         @Override
                         public boolean onConsoleMessage(ConsoleMessage cm) {
-                            // نطبع أي رسالة من الـ JavaScript في التطبيق
-                            showLog("JS Console: " + cm.message() + " (line " + cm.lineNumber() + ")");
+                            showLog("JS Console: " + cm.message());
                             return true;
                         }
 
@@ -119,9 +131,7 @@ jobs:
 
             private void showLog(String message) {
                 try {
-                    if (webView != null) {
-                        webView.evaluateJavascript("console.log('" + message.replace("'", "\\'") + "')", null);
-                    }
+                    if (webView != null) webView.evaluateJavascript("console.log('" + message.replace("'", "\\'") + "')", null);
                 } catch (Exception ignored) {}
             }
 
@@ -151,11 +161,8 @@ jobs:
             @Override
             public void onBackPressed() {
                 try {
-                    if (webView != null && webView.canGoBack()) {
-                        webView.goBack();
-                    } else {
-                        super.onBackPressed();
-                    }
+                    if (webView != null && webView.canGoBack()) webView.goBack();
+                    else super.onBackPressed();
                 } catch (Exception e) {
                     super.onBackPressed();
                 }
@@ -243,6 +250,16 @@ jobs:
         android {
             namespace 'com.bothoster.app'
             compileSdk 34
+
+            signingConfigs {
+                debug {
+                    storeFile file(System.getProperty("user.home") + "/.android/debug.keystore")
+                    storePassword "android"
+                    keyAlias "androiddebugkey"
+                    keyPassword "android"
+                }
+            }
+
             defaultConfig {
                 applicationId "com.bothoster.app"
                 minSdk 24
@@ -251,6 +268,9 @@ jobs:
                 versionName "1.0"
             }
             buildTypes {
+                debug {
+                    signingConfig signingConfigs.debug
+                }
                 release { minifyEnabled false }
             }
             compileOptions {
@@ -274,6 +294,11 @@ jobs:
       run: |
         gradle wrapper --gradle-version 8.7
         ./gradlew assembleDebug --no-daemon
+
+    - name: Verify APK Signature
+      run: |
+        echo "=== APK Signing Info ==="
+        $ANDROID_HOME/build-tools/*/apksigner verify --print-certs app/build/outputs/apk/debug/*.apk || true
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
