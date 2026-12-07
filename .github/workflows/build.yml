@@ -184,9 +184,12 @@ jobs:
         EOF
 
         # ---------- build.gradle (root) ----------
-        # بدون repositories (لأنها في settings.gradle)
         cat > build.gradle << 'EOF'
         buildscript {
+            repositories {
+                google()
+                mavenCentral()
+            }
             dependencies {
                 classpath 'com.android.tools.build:gradle:8.5.0'
             }
