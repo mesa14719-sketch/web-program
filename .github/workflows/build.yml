@@ -19,11 +19,11 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-    - name: Setup Android SDK
+    - name: Verify Android SDK
       run: |
         echo "ANDROID_HOME=$ANDROID_HOME"
-        ls -la $ANDROID_HOME || true
-        yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+        ls $ANDROID_HOME
+        ls $ANDROID_HOME/platforms || true
 
     - name: Create Android Project Structure
       run: |
@@ -90,7 +90,7 @@ jobs:
                 });
 
                 // 👇 غير الرابط ده لرابط موقعك على Render
-                webView.loadUrl("https://bot-hoster-aewa.onrender.com/");
+                webView.loadUrl("https://bot-hoster-aewa.onrender.com");
             }
 
             @Override
@@ -184,9 +184,12 @@ jobs:
         EOF
 
         # ---------- build.gradle (root) ----------
-        # بدون repositories (لأنها في settings.gradle)
         cat > build.gradle << 'EOF'
         buildscript {
+            repositories {
+                google()
+                mavenCentral()
+            }
             dependencies {
                 classpath 'com.android.tools.build:gradle:8.5.0'
             }
