@@ -22,7 +22,6 @@ jobs:
     - name: Verify Android SDK
       run: |
         echo "ANDROID_HOME=$ANDROID_HOME"
-        ls $ANDROID_HOME
         ls $ANDROID_HOME/platforms || true
 
     - name: Create Android Project Structure
@@ -40,6 +39,7 @@ jobs:
         import android.webkit.WebView;
         import android.webkit.WebViewClient;
         import android.webkit.WebChromeClient;
+        import android.webkit.ConsoleMessage;
         import android.webkit.ValueCallback;
         import android.webkit.WebChromeClient.FileChooserParams;
         import android.content.Intent;
@@ -56,41 +56,73 @@ jobs:
             protected void onCreate(Bundle savedInstanceState) {
                 super.onCreate(savedInstanceState);
 
-                webView = new WebView(this);
-                setContentView(webView);
+                try {
+                    webView = new WebView(this);
+                    setContentView(webView);
 
-                WebSettings s = webView.getSettings();
-                s.setJavaScriptEnabled(true);
-                s.setDomStorageEnabled(true);
-                s.setAllowFileAccess(true);
-                s.setCacheMode(WebSettings.LOAD_DEFAULT);
-                s.setSupportZoom(false);
-                s.setBuiltInZoomControls(false);
-                s.setLoadWithOverviewMode(true);
-                s.setUseWideViewPort(true);
+                    WebSettings s = webView.getSettings();
+                    s.setJavaScriptEnabled(true);
+                    s.setDomStorageEnabled(true);
+                    s.setAllowFileAccess(true);
+                    s.setCacheMode(WebSettings.LOAD_DEFAULT);
+                    s.setSupportZoom(false);
+                    s.setBuiltInZoomControls(false);
+                    s.setLoadWithOverviewMode(true);
+                    s.setUseWideViewPort(true);
 
-                webView.setWebViewClient(new WebViewClient());
-
-                webView.setWebChromeClient(new WebChromeClient() {
-                    @Override
-                    public boolean onShowFileChooser(WebView wv, ValueCallback<Uri[]> filePath, FileChooserParams params) {
-                        if (filePathCallback != null) {
-                            filePathCallback.onReceiveValue(null);
+                    webView.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                            showError("WebView Error", description + "\n\nURL: " + failingUrl + "\nCode: " + errorCode);
                         }
-                        filePathCallback = filePath;
-                        try {
-                            Intent intent = params.createIntent();
-                            startActivityForResult(intent, FILE_CHOOSER_REQUEST);
-                        } catch (Exception e) {
-                            filePathCallback = null;
-                            return false;
+                    });
+
+                    webView.setWebChromeClient(new WebChromeClient() {
+                        @Override
+                        public boolean onConsoleMessage(ConsoleMessage cm) {
+                            // نطبع أي رسالة من الـ JavaScript في التطبيق
+                            showLog("JS Console: " + cm.message() + " (line " + cm.lineNumber() + ")");
+                            return true;
                         }
-                        return true;
+
+                        @Override
+                        public boolean onShowFileChooser(WebView wv, ValueCallback<Uri[]> filePath, FileChooserParams params) {
+                            if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                            filePathCallback = filePath;
+                            try {
+                                Intent intent = params.createIntent();
+                                startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                            } catch (Exception e) {
+                                filePathCallback = null;
+                                showLog("FileChooser Error: " + e.getMessage());
+                                return false;
+                            }
+                            return true;
+                        }
+                    });
+
+                    webView.loadUrl("https://bot-hoster-aewa.onrender.com/");
+                } catch (Exception e) {
+                    showError("Create Error", e.getMessage() + "\n\n" + android.util.Log.getStackTraceString(e));
+                }
+            }
+
+            private void showError(String title, String message) {
+                try {
+                    String html = "<html><body style='background:#1a1d24;color:#fff;padding:20px;font-family:sans-serif;direction:rtl'>"
+                        + "<h1>⚠️ " + title + "</h1>"
+                        + "<pre style='background:#000;padding:10px;border-radius:8px;overflow:auto;white-space:pre-wrap;font-size:12px'>" + message + "</pre>"
+                        + "</body></html>";
+                    if (webView != null) webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                } catch (Exception ignored) {}
+            }
+
+            private void showLog(String message) {
+                try {
+                    if (webView != null) {
+                        webView.evaluateJavascript("console.log('" + message.replace("'", "\\'") + "')", null);
                     }
-                });
-
-                // 👇 غير الرابط ده لرابط موقعك على Render
-                webView.loadUrl("https://bot-hoster-aewa.onrender.com");
+                } catch (Exception ignored) {}
             }
 
             @Override
@@ -118,8 +150,15 @@ jobs:
 
             @Override
             public void onBackPressed() {
-                if (webView.canGoBack()) webView.goBack();
-                else super.onBackPressed();
+                try {
+                    if (webView != null && webView.canGoBack()) {
+                        webView.goBack();
+                    } else {
+                        super.onBackPressed();
+                    }
+                } catch (Exception e) {
+                    super.onBackPressed();
+                }
             }
         }
         EOF
