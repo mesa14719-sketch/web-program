@@ -20,7 +20,14 @@ jobs:
         distribution: 'temurin'
 
     - name: Setup Android SDK
-      uses: android-actions/setup-android@v3
+      run: |
+        # الـ Ubuntu runner بيجي مع Android SDK مثبت، تأكد بس إن الـ ANDROID_HOME مضبوط
+        echo "ANDROID_HOME=$ANDROID_HOME"
+        echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+        ls -la $ANDROID_HOME || true
+        ls -la $ANDROID_SDK_ROOT || true
+        # قبول تراخيص SDK
+        yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
     - name: Create Android Project Structure
       run: |
@@ -238,7 +245,7 @@ jobs:
     - name: Build APK
       run: |
         gradle wrapper --gradle-version 8.7
-        ./gradlew assembleDebug
+        ./gradlew assembleDebug --no-daemon
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
