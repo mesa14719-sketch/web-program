@@ -1,32 +1,25 @@
 # language: Python 3.11+, file: server.py
-# Bot Hosting Platform — Manual Webhook Support
-# Made By @SUNIOxRICH | @Firstoget (Code Stride)
+# Bot Hosting Platform — Python Only, No Auth, No Webhook
 
 import os
 import re
 import json
 import uuid
-import socket
 import sqlite3
 import asyncio
 import subprocess
-import secrets
-import hashlib
-import zipfile
 import shutil
+import zipfile
 import sys
 import urllib.request
-import urllib.parse
-import urllib.error
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Request, status
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, status
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import jwt
 
 # ============================================================
 # CONFIG
@@ -42,18 +35,8 @@ DATA_DIR.mkdir(exist_ok=True)
 BOTS_DIR.mkdir(exist_ok=True)
 UPLOADS_DIR.mkdir(exist_ok=True)
 
-JWT_SECRET   = os.environ.get("JWT_SECRET", secrets.token_urlsafe(48))
-JWT_ALGO     = "HS256"
-JWT_EXP_DAYS = 7
-
-ADMIN_EMAIL  = os.environ.get("ADMIN_EMAIL", "admin@local").lower().strip()
-PUBLIC_URL   = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-
 MAX_UPLOAD_MB = 50
-MAX_BOTS_PER_USER = 20
 
-PORT_START = 9100
-PORT_END   = 9999
 
 # ============================================================
 # DATABASE
@@ -68,32 +51,14 @@ def db():
 def init_db():
     with db() as conn:
         conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            is_admin INTEGER DEFAULT 0,
-            terms_accepted TEXT
-        );
         CREATE TABLE IF NOT EXISTS bots (
             id TEXT PRIMARY KEY,
-            user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
-            type TEXT NOT NULL,
             entry_file TEXT NOT NULL,
             status TEXT DEFAULT 'stopped',
             created_at TEXT NOT NULL,
             last_start TEXT,
-            pid INTEGER,
-            source TEXT DEFAULT 'upload',
-            github_url TEXT,
-            github_branch TEXT,
-            token TEXT,
-            port INTEGER,
-            webhook_url TEXT,
-            webhook_set_at TEXT,
-            FOREIGN KEY (user_id) REFERENCES users(id)
+            pid INTEGER
         );
         CREATE TABLE IF NOT EXISTS logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,90 +68,16 @@ def init_db():
             ts TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_logs_bot ON logs(bot_id, id DESC);
-        CREATE TABLE IF NOT EXISTS file_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            bot_id TEXT NOT NULL,
-            path TEXT NOT NULL,
-            content TEXT NOT NULL,
-            ts TEXT NOT NULL
-        );
         """)
-
-        ucols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
-        for col, ddl in [
-            ("is_admin", "ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0"),
-            ("terms_accepted", "ALTER TABLE users ADD COLUMN terms_accepted TEXT"),
-        ]:
-            if col not in ucols:
-                try: conn.execute(ddl)
-                except Exception: pass
-
-        bcols = [r["name"] for r in conn.execute("PRAGMA table_info(bots)").fetchall()]
-        for col, ddl in [
-            ("source", "ALTER TABLE bots ADD COLUMN source TEXT DEFAULT 'upload'"),
-            ("github_url", "ALTER TABLE bots ADD COLUMN github_url TEXT"),
-            ("github_branch", "ALTER TABLE bots ADD COLUMN github_branch TEXT"),
-            ("token", "ALTER TABLE bots ADD COLUMN token TEXT"),
-            ("port", "ALTER TABLE bots ADD COLUMN port INTEGER"),
-            ("webhook_url", "ALTER TABLE bots ADD COLUMN webhook_url TEXT"),
-            ("webhook_set_at", "ALTER TABLE bots ADD COLUMN webhook_set_at TEXT"),
-        ]:
-            if col not in bcols:
-                try: conn.execute(ddl)
-                except Exception: pass
 
 
 init_db()
-
-# ============================================================
-# AUTH
-# ============================================================
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
-    return salt.hex() + "$" + h.hex()
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_hex, h_hex = stored.split("$")
-        salt = bytes.fromhex(salt_hex)
-        h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
-        return secrets.compare_digest(h.hex(), h_hex)
-    except Exception:
-        return False
-
-
-def make_token(user_id: int, email: str) -> str:
-    payload = {"uid": user_id, "email": email, "exp": datetime.utcnow() + timedelta(days=JWT_EXP_DAYS)}
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
-
-
-def decode_token(token: str) -> Optional[dict]:
-    try:
-        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
-    except Exception:
-        return None
-
-
-def get_current_user(request: Request) -> dict:
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing token")
-    data = decode_token(auth[7:])
-    if not data:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-    with db() as conn:
-        row = conn.execute("SELECT id, email, is_admin FROM users WHERE id = ?", (data["uid"],)).fetchone()
-    if not row:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
-    return dict(row)
 
 
 # ============================================================
 # APP
 # ============================================================
-app = FastAPI(title="Bot Hosting Platform")
+app = FastAPI(title="Bot Hosting Platform — Python Only")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True,
@@ -199,17 +90,6 @@ PROCS: dict = {}
 # ============================================================
 # MODELS
 # ============================================================
-class RegisterPayload(BaseModel):
-    email: str
-    password: str
-    terms: bool
-
-
-class AuthPayload(BaseModel):
-    email: str
-    password: str
-
-
 class RenamePayload(BaseModel):
     name: str
 
@@ -224,142 +104,12 @@ class FileCreate(BaseModel):
     is_dir: bool = False
 
 
-class GitHubImport(BaseModel):
-    name: str
-    url: str
-    branch: str = "main"
-
-
-class SetWebhookPayload(BaseModel):
-    token: Optional[str] = None
-
-
-# ============================================================
-# AUTH ROUTES
-# ============================================================
-@app.post("/api/auth/register")
-def register(p: RegisterPayload):
-    if not p.terms:
-        raise HTTPException(400, "يجب الموافقة على الشروط والأحكام")
-
-    email = p.email.lower().strip()
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
-        raise HTTPException(400, "بريد غير صالح")
-    if len(p.password) < 8:
-        raise HTTPException(400, "كلمة المرور 8 أحرف على الأقل")
-    if not re.search(r"[A-Za-z]", p.password) or not re.search(r"\d", p.password):
-        raise HTTPException(400, "كلمة المرور يجب أن تحتوي حرفاً ورقماً")
-
-    with db() as conn:
-        if conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone():
-            raise HTTPException(400, "البريد مسجّل مسبقاً")
-
-        is_admin = 1 if email == ADMIN_EMAIL else 0
-        cur = conn.execute(
-            "INSERT INTO users (email, password_hash, created_at, is_admin, terms_accepted) VALUES (?, ?, ?, ?, ?)",
-            (email, hash_password(p.password), datetime.utcnow().isoformat(), is_admin, datetime.utcnow().isoformat())
-        )
-        uid = cur.lastrowid
-
-    return {"ok": True, "token": make_token(uid, email),
-            "user": {"id": uid, "email": email, "is_admin": bool(is_admin)}}
-
-
-@app.post("/api/auth/login")
-def login(p: AuthPayload):
-    email = p.email.lower().strip()
-    with db() as conn:
-        row = conn.execute(
-            "SELECT id, email, password_hash, is_admin FROM users WHERE email = ?", (email,)
-        ).fetchone()
-    if not row or not verify_password(p.password, row["password_hash"]):
-        raise HTTPException(401, "بيانات غير صحيحة")
-    return {"ok": True, "token": make_token(row["id"], row["email"]),
-            "user": {"id": row["id"], "email": row["email"], "is_admin": bool(row["is_admin"])}}
-
-
-@app.get("/api/auth/me")
-def me(user: dict = Depends(get_current_user)):
-    return {"ok": True, "user": {"id": user["id"], "email": user["email"], "is_admin": bool(user["is_admin"])}}
-
-
-# ============================================================
-# TELEGRAM API HELPERS
-# ============================================================
-def tg_api_call(token: str, method: str, params: dict = None) -> Optional[dict]:
-    try:
-        url = f"https://api.telegram.org/bot{token}/{method}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode())
-            return data
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
-def validate_telegram_token(token: str) -> Optional[dict]:
-    data = tg_api_call(token, "getMe")
-    if data and data.get("ok"):
-        return data.get("result")
-    return None
-
-
-def set_telegram_webhook(token: str, webhook_url: str) -> tuple:
-    try:
-        data = tg_api_call(token, "setWebhook", {
-            "url": webhook_url,
-            "drop_pending_updates": "false",
-            "max_connections": "40",
-        })
-        if data and data.get("ok"):
-            return True, "تم تفعيل Webhook"
-        return False, (data or {}).get("description", "فشل غير معروف")
-    except Exception as e:
-        return False, str(e)
-
-
-def remove_telegram_webhook(token: str) -> tuple:
-    try:
-        data = tg_api_call(token, "deleteWebhook", {"drop_pending_updates": "false"})
-        if data and data.get("ok"):
-            return True, "تم إزالة Webhook"
-        return False, (data or {}).get("description", "فشل")
-    except Exception as e:
-        return False, str(e)
-
-
-def get_webhook_info(token: str) -> Optional[dict]:
-    data = tg_api_call(token, "getWebhookInfo")
-    if data and data.get("ok"):
-        return data.get("result")
-    return None
-
-
 # ============================================================
 # BOT HELPERS
 # ============================================================
 def detect_bot_type(entry_file: str) -> Optional[str]:
-    lf = entry_file.lower()
-    if lf.endswith(".py"): return "python"
-    if lf.endswith(".php"): return "php"
-    return None
-
-
-def find_free_port() -> Optional[int]:
-    with db() as conn:
-        used = {r["port"] for r in conn.execute("SELECT port FROM bots WHERE port IS NOT NULL").fetchall()}
-    for p in range(PORT_START, PORT_END + 1):
-        if p in used: continue
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(('127.0.0.1', p))
-            s.close()
-            return p
-        except OSError:
-            s.close()
-            continue
+    if entry_file.lower().endswith(".py"):
+        return "python"
     return None
 
 
@@ -377,12 +127,13 @@ def bot_log(bot_id: str, type_: str, line: str):
 
 
 def find_entry_file(bot_dir: Path) -> Optional[str]:
-    priority = ["bot.py", "main.py", "app.py", "index.py", "index.php", "bot.php", "webhook.php"]
+    priority = ["bot.py", "main.py", "app.py", "index.py"]
     all_files = []
     for f in bot_dir.rglob("*"):
         if f.is_file():
             rel = f.relative_to(bot_dir).as_posix()
-            if "__MACOSX" in rel or rel.startswith("."): continue
+            if "__MACOSX" in rel or rel.startswith("."):
+                continue
             all_files.append(rel)
 
     for name in priority:
@@ -391,23 +142,24 @@ def find_entry_file(bot_dir: Path) -> Optional[str]:
                 return f
 
     py = [f for f in all_files if f.lower().endswith(".py")]
-    php = [f for f in all_files if f.lower().endswith(".php")]
-    if py: return py[0]
-    if php: return php[0]
+    if py:
+        return py[0]
     return None
 
 
 def install_requirements(bot_dir: Path, bot_id: str):
     req = None
     for candidate in bot_dir.rglob("requirements.txt"):
-        req = candidate; break
+        req = candidate
+        break
     if not req:
         return True
 
     bot_log(bot_id, "sys", "[pip] جارٍ التثبيت...")
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "-r", str(req)],
+            [sys.executable, "-m", "pip", "install", "--no-cache-dir",
+             "--disable-pip-version-check", "-r", str(req)],
             cwd=str(req.parent), capture_output=True, text=True, timeout=600,
         )
         if result.returncode == 0:
@@ -441,23 +193,14 @@ def extract_zip_safe(zip_path: Path, dest_dir: Path):
                 shutil.copyfileobj(src, f)
 
 
-def _download_file(url: str, dest: Path):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f)
-
-
 # ============================================================
 # BOTS ROUTES
 # ============================================================
 @app.get("/api/bots")
-def list_bots(user: dict = Depends(get_current_user)):
+def list_bots():
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, name, type, entry_file, status, created_at, last_start, source, github_url, "
-            "token, port, webhook_url, webhook_set_at "
-            "FROM bots WHERE user_id = ? ORDER BY created_at DESC",
-            (user["id"],)
+            "SELECT id, name, entry_file, status, created_at, last_start FROM bots ORDER BY created_at DESC"
         ).fetchall()
     return {"ok": True, "bots": [dict(r) for r in rows]}
 
@@ -468,16 +211,10 @@ async def upload_files(
     main_file: UploadFile = File(...),
     requirements: Optional[UploadFile] = File(None),
     extras: list[UploadFile] = File(default=[]),
-    user: dict = Depends(get_current_user),
 ):
     name = name.strip()[:60]
     if not name:
         raise HTTPException(400, "الاسم مطلوب")
-
-    with db() as conn:
-        cnt = conn.execute("SELECT COUNT(*) AS c FROM bots WHERE user_id = ?", (user["id"],)).fetchone()["c"]
-    if cnt >= MAX_BOTS_PER_USER:
-        raise HTTPException(400, f"الحد الأقصى {MAX_BOTS_PER_USER} بوت")
 
     bot_id = uuid.uuid4().hex[:12]
     bot_dir = BOTS_DIR / bot_id
@@ -495,7 +232,8 @@ async def upload_files(
             (bot_dir / "requirements.txt").write_bytes(req_content)
 
         for ex in (extras or []):
-            if not ex.filename: continue
+            if not ex.filename:
+                continue
             safe_name = Path(ex.filename).name
             content = await ex.read()
             (bot_dir / safe_name).write_bytes(content)
@@ -509,10 +247,10 @@ async def upload_files(
 
         entry = find_entry_file(bot_dir)
         if not entry:
-            raise HTTPException(400, "لم يُعثر على ملف .py أو .php")
+            raise HTTPException(400, "لم يُعثر على ملف .py")
         bot_type = detect_bot_type(entry)
         if not bot_type:
-            raise HTTPException(400, "نوع غير مدعوم")
+            raise HTTPException(400, "نوع غير مدعوم — Python فقط")
 
     except HTTPException:
         shutil.rmtree(bot_dir, ignore_errors=True)
@@ -523,140 +261,35 @@ async def upload_files(
 
     with db() as conn:
         conn.execute(
-            "INSERT INTO bots (id, user_id, name, type, entry_file, status, created_at, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'upload')",
-            (bot_id, user["id"], name, bot_type, entry, "stopped", datetime.utcnow().isoformat())
+            "INSERT INTO bots (id, name, entry_file, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (bot_id, name, entry, "stopped", datetime.utcnow().isoformat())
         )
 
     await asyncio.to_thread(install_requirements, bot_dir, bot_id)
-    return {"ok": True, "id": bot_id, "type": bot_type, "entry_file": entry}
-
-
-@app.post("/api/bots/import-github")
-async def import_github(p: GitHubImport, user: dict = Depends(get_current_user)):
-    name = p.name.strip()[:60]
-    if not name:
-        raise HTTPException(400, "الاسم مطلوب")
-
-    m = re.match(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?(?:tree/([^/]+))?/?$", p.url.strip())
-    if not m:
-        raise HTTPException(400, "رابط GitHub غير صالح")
-    owner, repo = m.group(1), m.group(2)
-    branch = p.branch.strip() or m.group(3) or "main"
-
-    with db() as conn:
-        cnt = conn.execute("SELECT COUNT(*) AS c FROM bots WHERE user_id = ?", (user["id"],)).fetchone()["c"]
-    if cnt >= MAX_BOTS_PER_USER:
-        raise HTTPException(400, f"الحد الأقصى {MAX_BOTS_PER_USER} بوت")
-
-    bot_id = uuid.uuid4().hex[:12]
-    bot_dir = BOTS_DIR / bot_id
-    bot_dir.mkdir(parents=True, exist_ok=True)
-
-    zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"
-    tmp_zip = UPLOADS_DIR / f"{bot_id}.zip"
-
-    try:
-        await asyncio.to_thread(_download_file, zip_url, tmp_zip)
-        extract_zip_safe(tmp_zip, bot_dir)
-    except Exception as e:
-        shutil.rmtree(bot_dir, ignore_errors=True)
-        tmp_zip.unlink(missing_ok=True)
-        raise HTTPException(400, f"فشل الاستيراد: {e}")
-    finally:
-        tmp_zip.unlink(missing_ok=True)
-
-    entry = find_entry_file(bot_dir)
-    if not entry:
-        shutil.rmtree(bot_dir, ignore_errors=True)
-        raise HTTPException(400, "لم يُعثر على ملف .py أو .php")
-    bot_type = detect_bot_type(entry)
-    if not bot_type:
-        shutil.rmtree(bot_dir, ignore_errors=True)
-        raise HTTPException(400, "نوع غير مدعوم")
-
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO bots (id, user_id, name, type, entry_file, status, created_at, source, github_url, github_branch) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'github', ?, ?)",
-            (bot_id, user["id"], name, bot_type, entry, "stopped",
-             datetime.utcnow().isoformat(), p.url.strip(), branch)
-        )
-
-    await asyncio.to_thread(install_requirements, bot_dir, bot_id)
-    return {"ok": True, "id": bot_id, "type": bot_type, "entry_file": entry}
-
-
-@app.post("/api/bots/{bot_id}/update-from-github")
-async def update_from_github(bot_id: str, user: dict = Depends(get_current_user)):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
-    if row["source"] != "github" or not row["github_url"]:
-        raise HTTPException(400, "لم يُستورد من GitHub")
-
-    m = re.match(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", row["github_url"])
-    if not m: raise HTTPException(400, "رابط غير صالح")
-    owner, repo = m.group(1), m.group(2)
-    branch = row["github_branch"] or "main"
-
-    bot_dir = BOTS_DIR / bot_id
-    new_dir = BOTS_DIR / f"{bot_id}_new"
-
-    proc = PROCS.pop(bot_id, None)
-    if proc and proc.poll() is None:
-        try: proc.terminate()
-        except Exception: pass
-
-    zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{branch}"
-    tmp_zip = UPLOADS_DIR / f"{bot_id}_upd.zip"
-
-    try:
-        if new_dir.exists(): shutil.rmtree(new_dir, ignore_errors=True)
-        new_dir.mkdir(parents=True)
-        await asyncio.to_thread(_download_file, zip_url, tmp_zip)
-        extract_zip_safe(tmp_zip, new_dir)
-    except Exception as e:
-        if new_dir.exists(): shutil.rmtree(new_dir, ignore_errors=True)
-        raise HTTPException(400, f"فشل التحديث: {e}")
-    finally:
-        tmp_zip.unlink(missing_ok=True)
-
-    if bot_dir.exists(): shutil.rmtree(bot_dir)
-    new_dir.rename(bot_dir)
-
-    bot_log(bot_id, "sys", "[update] تم التحديث من GitHub")
-    await asyncio.to_thread(install_requirements, bot_dir, bot_id)
-
-    with db() as conn:
-        conn.execute("UPDATE bots SET status='stopped', pid=NULL WHERE id=?", (bot_id,))
-
-    return {"ok": True}
+    return {"ok": True, "id": bot_id, "entry_file": entry}
 
 
 @app.post("/api/bots/{bot_id}/rename")
-def rename_bot(bot_id: str, p: RenamePayload, user: dict = Depends(get_current_user)):
+def rename_bot(bot_id: str, p: RenamePayload):
     name = p.name.strip()[:60]
-    if not name: raise HTTPException(400, "الاسم مطلوب")
+    if not name:
+        raise HTTPException(400, "الاسم مطلوب")
     with db() as conn:
-        if not conn.execute("SELECT id FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone():
+        if not conn.execute("SELECT id FROM bots WHERE id = ?", (bot_id,)).fetchone():
             raise HTTPException(404, "غير موجود")
         conn.execute("UPDATE bots SET name = ? WHERE id = ?", (name, bot_id))
     return {"ok": True}
 
 
 @app.delete("/api/bots/{bot_id}")
-def delete_bot(bot_id: str, user: dict = Depends(get_current_user)):
+def delete_bot(bot_id: str):
     with db() as conn:
-        row = conn.execute("SELECT id, token FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
+        row = conn.execute("SELECT id FROM bots WHERE id = ?", (bot_id,)).fetchone()
         if not row:
             raise HTTPException(404, "غير موجود")
-        if row["token"]:
-            try: remove_telegram_webhook(row["token"])
-            except Exception: pass
         conn.execute("DELETE FROM bots WHERE id = ?", (bot_id,))
         conn.execute("DELETE FROM logs WHERE bot_id = ?", (bot_id,))
-        conn.execute("DELETE FROM file_history WHERE bot_id = ?", (bot_id,))
     proc = PROCS.pop(bot_id, None)
     if proc and proc.poll() is None:
         try: proc.terminate()
@@ -669,31 +302,22 @@ def delete_bot(bot_id: str, user: dict = Depends(get_current_user)):
 # START / STOP
 # ============================================================
 @app.post("/api/bots/{bot_id}/start")
-def start_bot(bot_id: str, user: dict = Depends(get_current_user)):
+def start_bot(bot_id: str):
     with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
+        row = conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "غير موجود")
 
     existing = PROCS.get(bot_id)
     if existing and existing.poll() is None:
-        return {"ok": True, "pid": existing.pid, "port": row["port"]}
+        return {"ok": True, "pid": existing.pid}
 
     bot_dir = BOTS_DIR / bot_id
     entry = bot_dir / row["entry_file"]
     if not entry.exists():
         raise HTTPException(400, f"ملف الدخول مفقود: {row['entry_file']}")
 
-    port = None
-
-    if row["type"] == "python":
-        cmd = [sys.executable, "-u", str(entry)]
-    elif row["type"] == "php":
-        port = row["port"] or find_free_port()
-        if not port:
-            raise HTTPException(500, "لا يوجد منفذ متاح")
-        cmd = ["php", "-S", f"127.0.0.1:{port}", "-t", str(bot_dir), str(entry)]
-    else:
-        raise HTTPException(400, "نوع غير مدعوم")
+    cmd = [sys.executable, "-u", str(entry)]
 
     try:
         proc = subprocess.Popen(cmd, cwd=str(bot_dir),
@@ -704,43 +328,22 @@ def start_bot(bot_id: str, user: dict = Depends(get_current_user)):
 
     PROCS[bot_id] = proc
     with db() as conn:
-        if port:
-            conn.execute("UPDATE bots SET status='running', pid=?, last_start=?, port=? WHERE id=?",
-                         (proc.pid, datetime.utcnow().isoformat(), port, bot_id))
-        else:
-            conn.execute("UPDATE bots SET status='running', pid=?, last_start=? WHERE id=?",
-                         (proc.pid, datetime.utcnow().isoformat(), bot_id))
+        conn.execute("UPDATE bots SET status='running', pid=?, last_start=? WHERE id=?",
+                     (proc.pid, datetime.utcnow().isoformat(), bot_id))
 
-    bot_log(bot_id, "sys", f"[started] pid={proc.pid}" + (f" port={port}" if port else ""))
-
+    bot_log(bot_id, "sys", f"[started] pid={proc.pid}")
     asyncio.create_task(_stream_output(bot_id, proc))
-
-    # إذا كان بوت PHP وله توكن محفوظ — فعّل webhook تلقائياً
-    if row["type"] == "php" and row["token"] and PUBLIC_URL:
-        webhook_url = f"{PUBLIC_URL}/hook/{bot_id}"
-        asyncio.create_task(_auto_set_webhook(bot_id, row["token"], webhook_url))
-
-    return {"ok": True, "pid": proc.pid, "port": port}
-
-
-async def _auto_set_webhook(bot_id: str, token: str, webhook_url: str):
-    await asyncio.sleep(2)
-    ok, msg = set_telegram_webhook(token, webhook_url)
-    if ok:
-        bot_log(bot_id, "sys", f"[webhook] ✅ مفعّل: {webhook_url}")
-        with db() as conn:
-            conn.execute("UPDATE bots SET webhook_url=?, webhook_set_at=? WHERE id=?",
-                         (webhook_url, datetime.utcnow().isoformat(), bot_id))
-    else:
-        bot_log(bot_id, "err", f"[webhook] ❌ فشل: {msg}")
+    return {"ok": True, "pid": proc.pid}
 
 
 async def _stream_output(bot_id: str, proc: subprocess.Popen):
     def reader(stream, t):
         try:
             for line in iter(stream.readline, ""):
-                if line: bot_log(bot_id, t, line.rstrip("\n"))
-        except Exception: pass
+                if line:
+                    bot_log(bot_id, t, line.rstrip("\n"))
+        except Exception:
+            pass
         finally:
             try: stream.close()
             except Exception: pass
@@ -757,9 +360,9 @@ async def _stream_output(bot_id: str, proc: subprocess.Popen):
 
 
 @app.post("/api/bots/{bot_id}/stop")
-def stop_bot(bot_id: str, user: dict = Depends(get_current_user)):
+def stop_bot(bot_id: str):
     with db() as conn:
-        if not conn.execute("SELECT id FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone():
+        if not conn.execute("SELECT id FROM bots WHERE id = ?", (bot_id,)).fetchone():
             raise HTTPException(404, "غير موجود")
     proc = PROCS.get(bot_id)
     if proc and proc.poll() is None:
@@ -777,127 +380,20 @@ def stop_bot(bot_id: str, user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/bots/{bot_id}/restart")
-def restart_bot(bot_id: str, user: dict = Depends(get_current_user)):
-    stop_bot(bot_id, user)
-    import time as _t; _t.sleep(0.5)
-    return start_bot(bot_id, user)
-
-
-# ============================================================
-# WEBHOOK ROUTES
-# ============================================================
-@app.post("/api/bots/{bot_id}/set-webhook")
-async def api_set_webhook(bot_id: str, p: Optional[SetWebhookPayload] = None, user: dict = Depends(get_current_user)):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
-    if row["type"] != "php":
-        raise HTTPException(400, "تفعيل Webhook لبوتات PHP فقط")
-    if not PUBLIC_URL:
-        raise HTTPException(400, "PUBLIC_URL غير مضبوط على السيرفر")
-
-    # التوكن: من الطلب أو من قاعدة البيانات
-    token = ""
-    if p and p.token:
-        token = p.token.strip()
-    if not token:
-        token = row["token"] or ""
-    if not token:
-        raise HTTPException(400, "التوكن مطلوب — املأ الحقل بالتوكن من @BotFather")
-
-    # تحقق من صحة التوكن
-    me = validate_telegram_token(token)
-    if not me:
-        raise HTTPException(400, "توكن غير صالح — تأكد من @BotFather")
-
-    # احفظ التوكن
-    with db() as conn:
-        conn.execute("UPDATE bots SET token=? WHERE id=?", (token, bot_id))
-
-    webhook_url = f"{PUBLIC_URL}/hook/{bot_id}"
-    ok, msg = set_telegram_webhook(token, webhook_url)
-    if ok:
-        with db() as conn:
-            conn.execute("UPDATE bots SET webhook_url=?, webhook_set_at=? WHERE id=?",
-                         (webhook_url, datetime.utcnow().isoformat(), bot_id))
-        bot_log(bot_id, "sys", f"[webhook] ✅ {webhook_url}")
-        return {
-            "ok": True,
-            "message": msg,
-            "url": webhook_url,
-            "bot_username": me.get("username"),
-            "bot_name": me.get("first_name"),
-        }
-    raise HTTPException(400, msg)
-
-
-@app.post("/api/bots/{bot_id}/remove-webhook")
-async def api_remove_webhook(bot_id: str, user: dict = Depends(get_current_user)):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
-    if not row["token"]:
-        raise HTTPException(400, "لا يوجد توكن محفوظ")
-
-    ok, msg = remove_telegram_webhook(row["token"])
-    if ok:
-        with db() as conn:
-            conn.execute("UPDATE bots SET webhook_url=NULL, webhook_set_at=NULL WHERE id=?", (bot_id,))
-        bot_log(bot_id, "sys", "[webhook] تم الإزالة")
-        return {"ok": True, "message": msg}
-    raise HTTPException(400, msg)
-
-
-@app.get("/api/bots/{bot_id}/webhook-info")
-async def api_webhook_info(bot_id: str, user: dict = Depends(get_current_user)):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
-    if not row["token"]:
-        return {"ok": True, "info": None, "has_token": False, "webhook_url": row["webhook_url"]}
-    info = get_webhook_info(row["token"])
-    return {"ok": True, "info": info, "has_token": True, "webhook_url": row["webhook_url"]}
-
-
-@app.post("/hook/{bot_id}")
-async def webhook_receiver(bot_id: str, request: Request):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "غير موجود")
-    if row["type"] != "php":
-        raise HTTPException(400, "webhook مخصص لبوتات PHP")
-    if row["status"] != "running" or not row["port"]:
-        return Response(
-            content=json.dumps({"ok": False, "error": "bot not running"}),
-            status_code=503, media_type="application/json"
-        )
-
-    body = await request.body()
-    internal_url = f"http://127.0.0.1:{row['port']}/"
-    try:
-        req = urllib.request.Request(internal_url, data=body, method="POST")
-        req.add_header('Content-Type', 'application/json')
-        req.add_header('User-Agent', 'Mozilla/5.0')
-        with urllib.request.urlopen(req, timeout=25) as r:
-            response_body = r.read()
-            response_code = r.status
-        return Response(content=response_body, status_code=response_code)
-    except urllib.error.HTTPError as e:
-        return Response(content=e.read(), status_code=e.code)
-    except Exception as e:
-        bot_log(bot_id, "err", f"[webhook] {e}")
-        return Response(content=json.dumps({"ok": False, "error": str(e)}),
-                       status_code=500, media_type="application/json")
+def restart_bot(bot_id: str):
+    stop_bot(bot_id)
+    import time as _t
+    _t.sleep(0.5)
+    return start_bot(bot_id)
 
 
 # ============================================================
 # LOGS
 # ============================================================
 @app.get("/api/bots/{bot_id}/logs")
-def get_logs(bot_id: str, since: int = 0, user: dict = Depends(get_current_user)):
+def get_logs(bot_id: str, since: int = 0):
     with db() as conn:
-        if not conn.execute("SELECT id FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone():
+        if not conn.execute("SELECT id FROM bots WHERE id = ?", (bot_id,)).fetchone():
             raise HTTPException(404, "غير موجود")
         rows = conn.execute(
             "SELECT id, line, type, ts FROM logs WHERE bot_id = ? AND id > ? ORDER BY id ASC LIMIT 500",
@@ -907,15 +403,16 @@ def get_logs(bot_id: str, since: int = 0, user: dict = Depends(get_current_user)
 
 
 @app.get("/api/bots/{bot_id}/stream")
-async def stream_logs(bot_id: str, request: Request, user: dict = Depends(get_current_user)):
+async def stream_logs(bot_id: str, request: Request):
     with db() as conn:
-        if not conn.execute("SELECT id FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone():
+        if not conn.execute("SELECT id FROM bots WHERE id = ?", (bot_id,)).fetchone():
             raise HTTPException(404, "غير موجود")
 
     async def gen():
         last_id = 0
         while True:
-            if await request.is_disconnected(): break
+            if await request.is_disconnected():
+                break
             with db() as conn:
                 rows = conn.execute(
                     "SELECT id, line, type, ts FROM logs WHERE bot_id = ? AND id > ? ORDER BY id ASC LIMIT 100",
@@ -940,36 +437,41 @@ def _safe_path(base: Path, rel: str) -> Path:
     return p
 
 
-def _check_bot_owner(bot_id: str, user: dict) -> dict:
+def _check_bot_exists(bot_id: str) -> dict:
     with db() as conn:
-        row = conn.execute("SELECT * FROM bots WHERE id = ? AND user_id = ?", (bot_id, user["id"])).fetchone()
-    if not row: raise HTTPException(404, "غير موجود")
+        row = conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "غير موجود")
     return dict(row)
 
 
 @app.get("/api/bots/{bot_id}/files")
-def list_files(bot_id: str, user: dict = Depends(get_current_user)):
-    _check_bot_owner(bot_id, user)
+def list_files(bot_id: str):
+    _check_bot_exists(bot_id)
     bot_dir = BOTS_DIR / bot_id
-    if not bot_dir.exists(): return {"ok": True, "files": []}
+    if not bot_dir.exists():
+        return {"ok": True, "files": []}
 
     files = []
     for p in sorted(bot_dir.rglob("*")):
         rel = p.relative_to(bot_dir).as_posix()
-        if "__MACOSX" in rel: continue
+        if "__MACOSX" in rel:
+            continue
         if p.is_dir():
             files.append({"path": rel + "/", "type": "dir", "size": 0})
         else:
-            try: size = p.stat().st_size
-            except Exception: size = 0
+            try:
+                size = p.stat().st_size
+            except Exception:
+                size = 0
             files.append({"path": rel, "type": "file", "size": size})
 
     return {"ok": True, "files": files}
 
 
 @app.get("/api/bots/{bot_id}/file")
-def read_file(bot_id: str, path: str, user: dict = Depends(get_current_user)):
-    _check_bot_owner(bot_id, user)
+def read_file(bot_id: str, path: str):
+    _check_bot_exists(bot_id)
     fp = _safe_path(BOTS_DIR / bot_id, path)
     if not fp.exists() or not fp.is_file():
         raise HTTPException(404, "الملف غير موجود")
@@ -983,20 +485,11 @@ def read_file(bot_id: str, path: str, user: dict = Depends(get_current_user)):
 
 
 @app.put("/api/bots/{bot_id}/file")
-def write_file(bot_id: str, p: FileSave, user: dict = Depends(get_current_user)):
-    _check_bot_owner(bot_id, user)
+def write_file(bot_id: str, p: FileSave):
+    _check_bot_exists(bot_id)
     fp = _safe_path(BOTS_DIR / bot_id, p.path)
     if not fp.parent.exists():
         raise HTTPException(400, "المجلد غير موجود")
-    if fp.exists():
-        try:
-            old = fp.read_text(encoding="utf-8", errors="replace")
-            with db() as conn:
-                conn.execute(
-                    "INSERT INTO file_history (bot_id, path, content, ts) VALUES (?, ?, ?, ?)",
-                    (bot_id, p.path, old, datetime.utcnow().isoformat())
-                )
-        except Exception: pass
     try:
         fp.write_text(p.content, encoding="utf-8")
     except Exception as e:
@@ -1006,10 +499,11 @@ def write_file(bot_id: str, p: FileSave, user: dict = Depends(get_current_user))
 
 
 @app.post("/api/bots/{bot_id}/file/create")
-def create_file(bot_id: str, p: FileCreate, user: dict = Depends(get_current_user)):
-    _check_bot_owner(bot_id, user)
+def create_file(bot_id: str, p: FileCreate):
+    _check_bot_exists(bot_id)
     fp = _safe_path(BOTS_DIR / bot_id, p.path)
-    if fp.exists(): raise HTTPException(400, "الموجود مسبقاً")
+    if fp.exists():
+        raise HTTPException(400, "الموجود مسبقاً")
     if p.is_dir:
         fp.mkdir(parents=True, exist_ok=True)
     else:
@@ -1019,13 +513,16 @@ def create_file(bot_id: str, p: FileCreate, user: dict = Depends(get_current_use
 
 
 @app.delete("/api/bots/{bot_id}/file")
-def delete_file(bot_id: str, path: str, user: dict = Depends(get_current_user)):
-    _check_bot_owner(bot_id, user)
+def delete_file(bot_id: str, path: str):
+    _check_bot_exists(bot_id)
     fp = _safe_path(BOTS_DIR / bot_id, path)
-    if not fp.exists(): raise HTTPException(404, "غير موجود")
+    if not fp.exists():
+        raise HTTPException(404, "غير موجود")
     try:
-        if fp.is_dir(): shutil.rmtree(fp)
-        else: fp.unlink()
+        if fp.is_dir():
+            shutil.rmtree(fp)
+        else:
+            fp.unlink()
     except Exception as e:
         raise HTTPException(400, f"فشل الحذف: {e}")
     return {"ok": True}
@@ -1059,67 +556,6 @@ def icon():
     return Response(content=svg, media_type="image/svg+xml")
 
 
-@app.get("/sw.js")
-def service_worker():
-    js = '''const CACHE='bothoster-v1';const ASSETS=['/','/icon.svg','/manifest.json'];
-self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)).catch(()=>{}));self.skipWaiting();});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE).map(x=>caches.delete(x)))));self.clients.claim();});
-self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/hook/'))return;
-e.respondWith(caches.match(e.request).then(c=>{const f=fetch(e.request).then(r=>{if(r.ok&&e.request.method==='GET'){const cl=r.clone();caches.open(CACHE).then(c2=>c2.put(e.request,cl)).catch(()=>{});}return r;}).catch(()=>c);return c||f;}));});'''
-    return Response(content=js, media_type="application/javascript")
-
-
-# ============================================================
-# CRON
-# ============================================================
-@app.get("/api/cron/resume")
-def cron_resume():
-    restarted = []
-    with db() as conn:
-        rows = conn.execute("SELECT id FROM bots").fetchall()
-    for r in rows:
-        bid = r["id"]
-        if bid in PROCS and PROCS[bid].poll() is None: continue
-        bot_dir = BOTS_DIR / bid
-        with db() as conn:
-            b = conn.execute("SELECT * FROM bots WHERE id=?", (bid,)).fetchone()
-        if not b: continue
-        entry = bot_dir / b["entry_file"]
-        if not entry.exists(): continue
-
-        if b["type"] == "python":
-            cmd = [sys.executable, "-u", str(entry)]
-            port = None
-        elif b["type"] == "php":
-            port = b["port"] or find_free_port()
-            cmd = ["php", "-S", f"127.0.0.1:{port}", "-t", str(bot_dir), str(entry)]
-        else:
-            continue
-
-        try:
-            proc = subprocess.Popen(cmd, cwd=str(bot_dir),
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, bufsize=1)
-            PROCS[bid] = proc
-            with db() as conn:
-                if port:
-                    conn.execute("UPDATE bots SET status='running', pid=?, last_start=?, port=? WHERE id=?",
-                                 (proc.pid, datetime.utcnow().isoformat(), port, bid))
-                else:
-                    conn.execute("UPDATE bots SET status='running', pid=?, last_start=? WHERE id=?",
-                                 (proc.pid, datetime.utcnow().isoformat(), bid))
-            asyncio.create_task(_stream_output(bid, proc))
-
-            if b["type"] == "php" and b["token"] and PUBLIC_URL:
-                webhook_url = f"{PUBLIC_URL}/hook/{bid}"
-                asyncio.create_task(_auto_set_webhook(bid, b["token"], webhook_url))
-
-            restarted.append(bid)
-        except Exception as e:
-            bot_log(bid, "err", f"[cron] {e}")
-    return {"ok": True, "restarted": restarted}
-
-
 # ============================================================
 # ROOT
 # ============================================================
@@ -1132,8 +568,7 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "running": len([p for p in PROCS.values() if p.poll() is None]),
-            "public_url": PUBLIC_URL or "(not set)"}
+    return {"ok": True, "running": len([p for p in PROCS.values() if p.poll() is None])}
 
 
 if __name__ == "__main__":
