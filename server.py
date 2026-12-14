@@ -1,6 +1,6 @@
 """
 Bot Hoster - FastAPI Server
-Fixed version: async start_bot + proper log streaming
+Fixed: upload-files يقبل bot_id من query أو form، ويقرأ الملفات من أي حقل
 """
 import os
 import sys
@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from fastapi import FastAPI, UploadFile, HTTPException, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
@@ -36,13 +36,9 @@ app.add_middleware(
 )
 
 # ========== الحالة العامة ==========
-# PROCS: bot_id -> subprocess.Popen
 PROCS: Dict[str, subprocess.Popen] = {}
-# LOGS: bot_id -> list of log lines
 LOGS: Dict[str, List[str]] = {}
-# LOG_SUBSCRIBERS: bot_id -> set of asyncio.Queue
 LOG_SUBSCRIBERS: Dict[str, List[asyncio.Queue]] = {}
-# LOCK لحماية الـ dicts من التعديل المتزامن
 STATE_LOCK = threading.Lock()
 
 
@@ -62,6 +58,7 @@ def bot_info(bot_id: str) -> Optional[dict]:
         "running": running,
         "files": [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()],
         "started_at": getattr(proc, "_started_at", None) if proc else None,
+        "pid": proc.pid if proc else None,
     }
 
 
@@ -69,11 +66,9 @@ def append_log(bot_id: str, line: str):
     """يضيف سطر للسجل ويرسله للمشتركين"""
     with STATE_LOCK:
         LOGS.setdefault(bot_id, []).append(line)
-        # حد أقصى 5000 سطر
         if len(LOGS[bot_id]) > 5000:
             LOGS[bot_id] = LOGS[bot_id][-5000:]
         subscribers = list(LOG_SUBSCRIBERS.get(bot_id, []))
-    # إرسال للمشتركين (SSE)
     for q in subscribers:
         try:
             q.put_nowait(line)
@@ -97,7 +92,6 @@ async def _stream_output_async(bot_id: str, proc: subprocess.Popen):
                 except Exception:
                     text = str(raw)
                 line = f"{prefix}{text}"
-                # إرسال للسجل
                 with STATE_LOCK:
                     LOGS.setdefault(bot_id, []).append(line)
                     if len(LOGS[bot_id]) > 5000:
@@ -116,49 +110,12 @@ async def _stream_output_async(bot_id: str, proc: subprocess.Popen):
             except Exception:
                 pass
 
-    # تشغيل القارئين في threads
     t_out = threading.Thread(target=reader, args=(proc.stdout, ""), daemon=True)
     t_err = threading.Thread(target=reader, args=(proc.stderr, "[stderr] "), daemon=True)
     t_out.start()
     t_err.start()
 
-    # انتظار انتهاء العملية
     await loop.run_in_executor(None, proc.wait)
-    append_log(bot_id, f"[system] العملية توقفت (exit code: {proc.returncode})")
-
-    with STATE_LOCK:
-        if PROCS.get(bot_id) is proc:
-            PROCS.pop(bot_id, None)
-
-
-def _stream_output_sync(bot_id: str, proc: subprocess.Popen):
-    """
-    نسخة sync تعمل في thread مستقل (للاستخدام من دوال sync).
-    """
-    def reader(stream, prefix=""):
-        try:
-            for raw in iter(stream.readline, b""):
-                if not raw:
-                    break
-                try:
-                    text = raw.decode("utf-8", errors="replace").rstrip("\n")
-                except Exception:
-                    text = str(raw)
-                append_log(bot_id, f"{prefix}{text}")
-        except Exception:
-            pass
-        finally:
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-    t_out = threading.Thread(target=reader, args=(proc.stdout, ""), daemon=True)
-    t_err = threading.Thread(target=reader, args=(proc.stderr, "[stderr] "), daemon=True)
-    t_out.start()
-    t_err.start()
-
-    proc.wait()
     append_log(bot_id, f"[system] العملية توقفت (exit code: {proc.returncode})")
 
     with STATE_LOCK:
@@ -191,31 +148,70 @@ async def list_bots():
 async def create_bot():
     bot_id = uuid.uuid4().hex[:12]
     bot_dir(bot_id).mkdir(parents=True, exist_ok=True)
-    return {"id": bot_id, "message": "تم إنشاء البوت"}
+    return {"id": bot_id, "bot_id": bot_id, "message": "تم إنشاء البوت"}
 
 
+# ---------- upload-files (مصلح) ----------
 @app.post("/api/bots/upload-files")
-async def upload_files(files: List[UploadFile] = File(...), bot_id: Optional[str] = None):
+async def upload_files(request: Request):
     """
-    يرفع ملفات (أو ملف zip) لبوت محدد.
+    يرفع ملفات أو zip لبوت محدد.
+    يقبل bot_id من query (?bot_id=...) أو من form-data (bot_id / id / botId).
+    يقبل الملفات تحت أي اسم: files / file / zip / bot_file ...
     """
-    if not bot_id:
-        raise HTTPException(400, "bot_id مطلوب")
+    content_type = request.headers.get("content-type", "")
+    print(f"[upload] content-type: {content_type}")
 
+    # bot_id من query
+    bot_id = request.query_params.get("bot_id") or request.query_params.get("id")
+
+    files_to_save: List[UploadFile] = []
+
+    if "multipart/form-data" in content_type:
+        try:
+            form = await request.form()
+        except Exception as e:
+            raise HTTPException(400, f"فشل قراءة النموذج: {e}")
+
+        if not bot_id:
+            bot_id = form.get("bot_id") or form.get("id") or form.get("botId")
+
+        for _, value in form.multi_items():
+            if isinstance(value, UploadFile):
+                files_to_save.append(value)
+    elif "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        if not bot_id:
+            bot_id = form.get("bot_id") or form.get("id")
+        raise HTTPException(400, "يجب إرسال الملفات بصيغة multipart/form-data")
+    else:
+        raise HTTPException(400, "يجب إرسال الملفات بصيغة multipart/form-data")
+
+    if not bot_id:
+        raise HTTPException(400, "bot_id مطلوب (أرسله في ?bot_id=... أو داخل form-data)")
+
+    bot_id = str(bot_id)
     d = bot_dir(bot_id)
     d.mkdir(parents=True, exist_ok=True)
 
+    if not files_to_save:
+        raise HTTPException(400, "لم يتم إرسال أي ملفات")
+
     saved = []
-    for f in files:
-        # تأمين اسم الملف
-        safe_name = os.path.basename(f.filename or "file")
-        dest = d / safe_name
-        # لو zip، فك الضغط
+    for f in files_to_save:
+        safe_name = os.path.basename(f.filename or "")
+        if not safe_name:
+            continue
         content = await f.read()
+        if not content:
+            continue
+
+        dest = d / safe_name
+
         if safe_name.lower().endswith(".zip"):
+            zip_path = d / safe_name
+            zip_path.write_bytes(content)
             try:
-                zip_path = d / safe_name
-                zip_path.write_bytes(content)
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     zf.extractall(d)
                 zip_path.unlink(missing_ok=True)
@@ -226,19 +222,16 @@ async def upload_files(files: List[UploadFile] = File(...), bot_id: Optional[str
             dest.write_bytes(content)
             saved.append(safe_name)
 
-    return {"saved": saved, "bot_id": bot_id}
+    append_log(bot_id, f"[system] تم رفع {len(saved)} ملف")
+    return {"saved": saved, "bot_id": bot_id, "count": len(saved)}
 
 
 @app.post("/api/bots/{bot_id}/start")
 async def start_bot(bot_id: str):
-    """
-    يشغّل البوت. async def → event loop شغال → asyncio.create_task يعمل.
-    """
     d = bot_dir(bot_id)
     if not d.exists():
         raise HTTPException(404, "البوت غير موجود")
 
-    # إذا شغال مسبقاً
     with STATE_LOCK:
         existing = PROCS.get(bot_id)
         if existing and existing.poll() is None:
@@ -247,11 +240,6 @@ async def start_bot(bot_id: str):
     main_py = d / "main.py"
     if not main_py.exists():
         raise HTTPException(400, "main.py غير موجود في مجلد البوت")
-
-    # اختيار الأمر
-    if (d / "requirements.txt").exists():
-        # يمكن تثبيت المتطلبات (اختياري)
-        pass
 
     try:
         env = os.environ.copy()
@@ -272,9 +260,7 @@ async def start_bot(bot_id: str):
             LOGS.setdefault(bot_id, [])
             LOG_SUBSCRIBERS.setdefault(bot_id, [])
 
-        # تشغيل قارئ السجل كـ task (الآن في event loop شغال ✅)
         asyncio.create_task(_stream_output_async(bot_id, proc))
-
         append_log(bot_id, f"[system] تم تشغيل البوت (PID: {proc.pid})")
         return {"status": "started", "pid": proc.pid}
 
@@ -339,7 +325,6 @@ async def list_files(bot_id: str):
 async def read_file(bot_id: str, path: str):
     d = bot_dir(bot_id)
     target = (d / path).resolve()
-    # تأمين من path traversal
     if not str(target).startswith(str(d.resolve())):
         raise HTTPException(400, "مسار غير صالح")
     if not target.exists():
@@ -372,18 +357,13 @@ async def get_logs(bot_id: str, tail: int = 200):
 
 @app.get("/api/bots/{bot_id}/logs/stream")
 async def stream_logs(bot_id: str, request: Request):
-    """
-    SSE: بث السجلات مباشرة.
-    """
     queue: asyncio.Queue = asyncio.Queue()
 
     with STATE_LOCK:
         LOG_SUBSCRIBERS.setdefault(bot_id, []).append(queue)
-        # إرسال آخر 200 سطر
         history = LOGS.get(bot_id, [])[-200:]
 
     async def event_gen():
-        # إرسال التاريخ أولاً
         for line in history:
             yield f"data: {json.dumps({'line': line}, ensure_ascii=False)}\n\n"
         try:
