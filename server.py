@@ -1,6 +1,6 @@
 """
 Bot Hoster - FastAPI Server
-Fixed: upload-files يقبل bot_id من query أو form، ويقرأ الملفات من أي حقل
+متوافق 100% مع index.html
 """
 import os
 import sys
@@ -11,6 +11,7 @@ import asyncio
 import zipfile
 import subprocess
 import threading
+import urllib.request
 from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
@@ -24,9 +25,9 @@ import uvicorn
 BASE_DIR = Path("/app")
 BOTS_DIR = BASE_DIR / "bots"
 BOTS_DIR.mkdir(parents=True, exist_ok=True)
+META_FILE = BOTS_DIR / "metadata.json"
 
 app = FastAPI(title="Bot Hoster")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,54 +36,70 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ========== الحالة العامة ==========
+# ========== الحالة ==========
 PROCS: Dict[str, subprocess.Popen] = {}
-LOGS: Dict[str, List[str]] = {}
-LOG_SUBSCRIBERS: Dict[str, List[asyncio.Queue]] = {}
-STATE_LOCK = threading.Lock()
+LOGS: Dict[str, List[dict]] = {}
+LOG_SUBS: Dict[str, List[asyncio.Queue]] = {}
+META: Dict[str, dict] = {}
+LOCK = threading.Lock()
 
 
-# ========== دوال مساعدة ==========
-def bot_dir(bot_id: str) -> Path:
-    return BOTS_DIR / bot_id
+# ========== Metadata (name, created_at, entry_file) ==========
+def load_meta():
+    global META
+    try:
+        if META_FILE.exists():
+            META = json.loads(META_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        META = {}
 
 
-def bot_info(bot_id: str) -> Optional[dict]:
-    d = bot_dir(bot_id)
-    if not d.exists():
-        return None
-    proc = PROCS.get(bot_id)
-    running = proc is not None and proc.poll() is None
+def save_meta():
+    try:
+        META_FILE.write_text(json.dumps(META, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_meta(bot_id: str) -> dict:
+    d = BOTS_DIR / bot_id
+    m = META.get(bot_id, {})
+    entry = m.get("entry_file")
+    if not entry:
+        if (d / "main.py").exists():
+            entry = "main.py"
+        elif (d / "python.py").exists():
+            entry = "python.py"
+        else:
+            entry = "main.py"
     return {
         "id": bot_id,
-        "running": running,
-        "files": [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()],
-        "started_at": getattr(proc, "_started_at", None) if proc else None,
-        "pid": proc.pid if proc else None,
+        "name": m.get("name", bot_id),
+        "created_at": m.get("created_at", datetime.utcnow().isoformat()),
+        "entry_file": entry,
+        "status": "running" if (PROCS.get(bot_id) and PROCS[bot_id].poll() is None) else "stopped",
     }
 
 
-def append_log(bot_id: str, line: str):
-    """يضيف سطر للسجل ويرسله للمشتركين"""
-    with STATE_LOCK:
-        LOGS.setdefault(bot_id, []).append(line)
+# ========== Logs ==========
+def add_log(bot_id: str, line: str, type_: str = "out"):
+    entry = {"ts": datetime.utcnow().isoformat(), "line": line, "type": type_}
+    with LOCK:
+        LOGS.setdefault(bot_id, []).append(entry)
         if len(LOGS[bot_id]) > 5000:
             LOGS[bot_id] = LOGS[bot_id][-5000:]
-        subscribers = list(LOG_SUBSCRIBERS.get(bot_id, []))
-    for q in subscribers:
+        subs = list(LOG_SUBS.get(bot_id, []))
+    for q in subs:
         try:
-            q.put_nowait(line)
+            q.put_nowait(entry)
         except Exception:
             pass
 
 
-async def _stream_output_async(bot_id: str, proc: subprocess.Popen):
-    """
-    يقرأ stdout/stderr من subprocess ويرسلها للسجل (async).
-    """
+async def stream_output(bot_id: str, proc: subprocess.Popen):
     loop = asyncio.get_event_loop()
 
-    def reader(stream, prefix=""):
+    def reader(stream, prefix="", type_="out"):
         try:
             for raw in iter(stream.readline, b""):
                 if not raw:
@@ -91,15 +108,15 @@ async def _stream_output_async(bot_id: str, proc: subprocess.Popen):
                     text = raw.decode("utf-8", errors="replace").rstrip("\n")
                 except Exception:
                     text = str(raw)
-                line = f"{prefix}{text}"
-                with STATE_LOCK:
-                    LOGS.setdefault(bot_id, []).append(line)
+                entry = {"ts": datetime.utcnow().isoformat(), "line": prefix + text, "type": type_}
+                with LOCK:
+                    LOGS.setdefault(bot_id, []).append(entry)
                     if len(LOGS[bot_id]) > 5000:
                         LOGS[bot_id] = LOGS[bot_id][-5000:]
-                    subs = list(LOG_SUBSCRIBERS.get(bot_id, []))
+                    subs = list(LOG_SUBS.get(bot_id, []))
                 for q in subs:
                     try:
-                        loop.call_soon_threadsafe(q.put_nowait, line)
+                        loop.call_soon_threadsafe(q.put_nowait, entry)
                     except Exception:
                         pass
         except Exception:
@@ -110,120 +127,218 @@ async def _stream_output_async(bot_id: str, proc: subprocess.Popen):
             except Exception:
                 pass
 
-    t_out = threading.Thread(target=reader, args=(proc.stdout, ""), daemon=True)
-    t_err = threading.Thread(target=reader, args=(proc.stderr, "[stderr] "), daemon=True)
-    t_out.start()
-    t_err.start()
+    threading.Thread(target=reader, args=(proc.stdout, "", "out"), daemon=True).start()
+    threading.Thread(target=reader, args=(proc.stderr, "", "err"), daemon=True).start()
 
     await loop.run_in_executor(None, proc.wait)
-    append_log(bot_id, f"[system] العملية توقفت (exit code: {proc.returncode})")
-
-    with STATE_LOCK:
+    add_log(bot_id, f"العملية توقفت (exit code: {proc.returncode})", "sys")
+    with LOCK:
         if PROCS.get(bot_id) is proc:
             PROCS.pop(bot_id, None)
 
 
-# ========== API ==========
+# ========== Helpers ==========
+def bot_dir(bot_id: str) -> Path:
+    return BOTS_DIR / bot_id
 
+
+def safe_name(filename: str) -> str:
+    return os.path.basename(filename or "file").strip() or "file"
+
+
+def save_upload(d: Path, file: UploadFile) -> List[str]:
+    """يحفظ ملف أو يفك zip، يرجّع قائمة الملفات المحفوظة"""
+    name = safe_name(file.filename)
+    content = file.file.read()
+    if not content:
+        return []
+
+    dest = d / name
+
+    if name.lower().endswith(".zip"):
+        dest.write_bytes(content)
+        try:
+            with zipfile.ZipFile(dest, "r") as zf:
+                zf.extractall(d)
+            dest.unlink(missing_ok=True)
+            return [f"{name} (zip)"]
+        except Exception as e:
+            raise HTTPException(400, f"فشل فك ضغط {name}: {e}")
+    else:
+        dest.write_bytes(content)
+        return [name]
+
+
+def ensure_entry_file(d: Path, preferred: Optional[str] = None) -> Optional[str]:
+    """يحدد entry_file: main.py أو python.py أو أول .py"""
+    if preferred and (d / preferred).exists():
+        return preferred
+    if (d / "main.py").exists():
+        return "main.py"
+    if (d / "python.py").exists():
+        # نسخه لـ main.py
+        shutil.copy2(d / "python.py", d / "main.py")
+        return "main.py"
+    pys = sorted(d.glob("*.py"))
+    if pys:
+        shutil.copy2(pys[0], d / "main.py")
+        return pys[0].name
+    return None
+
+
+# ========== API ==========
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    index_file = BASE_DIR / "index.html"
-    if index_file.exists():
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Bot Hoster</h1><p>index.html not found</p>")
+    f = BASE_DIR / "index.html"
+    if f.exists():
+        return HTMLResponse(f.read_text(encoding="utf-8"))
+    return HTMLResponse("<h1>Bot Hoster</h1>")
 
 
 @app.get("/api/bots")
 async def list_bots():
+    load_meta()
     bots = []
-    for d in BOTS_DIR.iterdir():
-        if d.is_dir():
-            info = bot_info(d.name)
-            if info:
-                bots.append(info)
+    if BOTS_DIR.exists():
+        for d in BOTS_DIR.iterdir():
+            if d.is_dir():
+                bots.append(get_meta(d.name))
+    bots.sort(key=lambda b: b.get("created_at", ""), reverse=True)
     return {"bots": bots}
 
 
-@app.post("/api/bots/create")
-async def create_bot():
-    bot_id = uuid.uuid4().hex[:12]
-    bot_dir(bot_id).mkdir(parents=True, exist_ok=True)
-    return {"id": bot_id, "bot_id": bot_id, "message": "تم إنشاء البوت"}
-
-
-# ---------- upload-files (مصلح) ----------
 @app.post("/api/bots/upload-files")
 async def upload_files(request: Request):
     """
-    يرفع ملفات أو zip لبوت محدد.
-    يقبل bot_id من query (?bot_id=...) أو من form-data (bot_id / id / botId).
-    يقبل الملفات تحت أي اسم: files / file / zip / bot_file ...
+    يقبل:
+      - name (اسم البوت)
+      - main_file (.py أو .zip)
+      - requirements (.txt اختياري)
+      - extras (ملفات إضافية متعددة اختياري)
     """
     content_type = request.headers.get("content-type", "")
     print(f"[upload] content-type: {content_type}")
 
-    # bot_id من query
-    bot_id = request.query_params.get("bot_id") or request.query_params.get("id")
+    if "multipart/form-data" not in content_type:
+        raise HTTPException(400, "يجب إرسال multipart/form-data")
 
-    files_to_save: List[UploadFile] = []
-
-    if "multipart/form-data" in content_type:
-        try:
-            form = await request.form()
-        except Exception as e:
-            raise HTTPException(400, f"فشل قراءة النموذج: {e}")
-
-        if not bot_id:
-            bot_id = form.get("bot_id") or form.get("id") or form.get("botId")
-
-        for _, value in form.multi_items():
-            if isinstance(value, UploadFile):
-                files_to_save.append(value)
-    elif "application/x-www-form-urlencoded" in content_type:
+    try:
         form = await request.form()
-        if not bot_id:
-            bot_id = form.get("bot_id") or form.get("id")
-        raise HTTPException(400, "يجب إرسال الملفات بصيغة multipart/form-data")
-    else:
-        raise HTTPException(400, "يجب إرسال الملفات بصيغة multipart/form-data")
+    except Exception as e:
+        raise HTTPException(400, f"فشل قراءة النموذج: {e}")
 
-    if not bot_id:
-        raise HTTPException(400, "bot_id مطلوب (أرسله في ?bot_id=... أو داخل form-data)")
+    name = (form.get("name") or "").strip()
+    main_file: Optional[UploadFile] = None
+    requirements: Optional[UploadFile] = None
+    extras: List[UploadFile] = []
 
-    bot_id = str(bot_id)
+    for key, value in form.multi_items():
+        if isinstance(value, UploadFile):
+            if key == "main_file":
+                main_file = value
+            elif key == "requirements":
+                requirements = value
+            elif key == "extras":
+                extras.append(value)
+
+    if not name:
+        raise HTTPException(400, "اسم البوت مطلوب")
+    if not main_file:
+        raise HTTPException(400, "ملف البوت (main_file) مطلوب")
+
+    bot_id = uuid.uuid4().hex[:12]
     d = bot_dir(bot_id)
     d.mkdir(parents=True, exist_ok=True)
 
-    if not files_to_save:
-        raise HTTPException(400, "لم يتم إرسال أي ملفات")
-
     saved = []
-    for f in files_to_save:
-        safe_name = os.path.basename(f.filename or "")
-        if not safe_name:
-            continue
-        content = await f.read()
-        if not content:
-            continue
 
-        dest = d / safe_name
+    # main file
+    saved += save_upload(d, main_file)
 
-        if safe_name.lower().endswith(".zip"):
-            zip_path = d / safe_name
-            zip_path.write_bytes(content)
-            try:
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    zf.extractall(d)
-                zip_path.unlink(missing_ok=True)
-                saved.append(f"{safe_name} (extracted)")
-            except Exception as e:
-                raise HTTPException(400, f"فشل فك الضغط: {e}")
-        else:
-            dest.write_bytes(content)
-            saved.append(safe_name)
+    # requirements
+    if requirements:
+        saved += save_upload(d, requirements)
 
-    append_log(bot_id, f"[system] تم رفع {len(saved)} ملف")
-    return {"saved": saved, "bot_id": bot_id, "count": len(saved)}
+    # extras
+    for ex in extras:
+        saved += save_upload(d, ex)
+
+    entry = ensure_entry_file(d)
+    if not entry:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, "لا يوجد ملف .py داخل المرفقات")
+
+    # حفظ metadata
+    load_meta()
+    META[bot_id] = {
+        "name": name,
+        "created_at": datetime.utcnow().isoformat(),
+        "entry_file": entry,
+    }
+    save_meta()
+
+    print(f"[upload] bot {bot_id} → {saved}")
+    return {
+        "id": bot_id,
+        "bot_id": bot_id,
+        "name": name,
+        "entry_file": entry,
+        "files": saved,
+    }
+
+
+@app.post("/api/bots/import-github")
+async def import_github(request: Request):
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    url = (body.get("url") or "").strip()
+    branch = (body.get("branch") or "main").strip()
+
+    if not name or not url:
+        raise HTTPException(400, "name و url مطلوبان")
+
+    # تحويل رابط GitHub إلى raw
+    url = url.rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+
+    zip_url = f"{url}/archive/refs/heads/{branch}.zip"
+
+    bot_id = uuid.uuid4().hex[:12]
+    d = bot_dir(bot_id)
+    d.mkdir(parents=True, exist_ok=True)
+
+    try:
+        tmp_zip = d / "_repo.zip"
+        urllib.request.urlretrieve(zip_url, tmp_zip)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            zf.extractall(d)
+        tmp_zip.unlink(missing_ok=True)
+
+        # نقل محتويات المجلد المستخرج إلى الجذر
+        subdirs = [p for p in d.iterdir() if p.is_dir()]
+        if len(subdirs) == 1:
+            inner = subdirs[0]
+            for item in inner.iterdir():
+                shutil.move(str(item), str(d / item.name))
+            inner.rmdir()
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, f"فشل الاستيراد: {e}")
+
+    entry = ensure_entry_file(d)
+    if not entry:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, "لا يوجد ملف .py في المستودع")
+
+    load_meta()
+    META[bot_id] = {
+        "name": name,
+        "created_at": datetime.utcnow().isoformat(),
+        "entry_file": entry,
+    }
+    save_meta()
+    return {"id": bot_id, "name": name, "entry_file": entry}
 
 
 @app.post("/api/bots/{bot_id}/start")
@@ -232,59 +347,66 @@ async def start_bot(bot_id: str):
     if not d.exists():
         raise HTTPException(404, "البوت غير موجود")
 
-    with STATE_LOCK:
-        existing = PROCS.get(bot_id)
-        if existing and existing.poll() is None:
-            return {"status": "already_running", "pid": existing.pid}
+    with LOCK:
+        p = PROCS.get(bot_id)
+        if p and p.poll() is None:
+            return {"status": "already_running", "pid": p.pid}
 
-    main_py = d / "main.py"
-    if not main_py.exists():
-        raise HTTPException(400, "main.py غير موجود في مجلد البوت")
+    meta = get_meta(bot_id)
+    entry = meta["entry_file"]
+    entry_path = d / entry
+    if not entry_path.exists():
+        raise HTTPException(400, f"ملف الدخول {entry} غير موجود")
+
+    # تثبيت requirements (إن وجدت)
+    req = d / "requirements.txt"
+    if req.exists():
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "-r", str(req)],
+                cwd=str(d), timeout=120, check=False
+            )
+        except Exception as e:
+            add_log(bot_id, f"pip install فشل: {e}", "err")
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     try:
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-
         proc = subprocess.Popen(
-            [sys.executable, "-u", str(main_py)],
+            [sys.executable, "-u", str(entry_path)],
             cwd=str(d),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
         )
-        proc._started_at = datetime.utcnow().isoformat()
-
-        with STATE_LOCK:
-            PROCS[bot_id] = proc
-            LOGS.setdefault(bot_id, [])
-            LOG_SUBSCRIBERS.setdefault(bot_id, [])
-
-        asyncio.create_task(_stream_output_async(bot_id, proc))
-        append_log(bot_id, f"[system] تم تشغيل البوت (PID: {proc.pid})")
-        return {"status": "started", "pid": proc.pid}
-
     except Exception as e:
-        append_log(bot_id, f"[error] فشل التشغيل: {e}")
-        raise HTTPException(500, f"فشل تشغيل البوت: {e}")
+        raise HTTPException(500, f"فشل التشغيل: {e}")
+
+    with LOCK:
+        PROCS[bot_id] = proc
+        LOGS.setdefault(bot_id, [])
+        LOG_SUBS.setdefault(bot_id, [])
+
+    add_log(bot_id, f"تم التشغيل (PID: {proc.pid})", "sys")
+    asyncio.create_task(stream_output(bot_id, proc))
+    return {"status": "started", "pid": proc.pid}
 
 
 @app.post("/api/bots/{bot_id}/stop")
 async def stop_bot(bot_id: str):
-    with STATE_LOCK:
+    with LOCK:
         proc = PROCS.get(bot_id)
     if not proc or proc.poll() is not None:
         return {"status": "not_running"}
+    proc.terminate()
     try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        append_log(bot_id, "[system] تم إيقاف البوت")
-        return {"status": "stopped"}
-    except Exception as e:
-        raise HTTPException(500, f"فشل الإيقاف: {e}")
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    add_log(bot_id, "تم الإيقاف", "sys")
+    return {"status": "stopped"}
 
 
 @app.post("/api/bots/{bot_id}/restart")
@@ -300,96 +422,131 @@ async def delete_bot(bot_id: str):
     d = bot_dir(bot_id)
     if d.exists():
         shutil.rmtree(d)
-    with STATE_LOCK:
+    with LOCK:
         LOGS.pop(bot_id, None)
-        LOG_SUBSCRIBERS.pop(bot_id, None)
+        LOG_SUBS.pop(bot_id, None)
+    load_meta()
+    META.pop(bot_id, None)
+    save_meta()
     return {"status": "deleted"}
 
 
+@app.get("/api/bots/{bot_id}/logs")
+async def get_logs(bot_id: str, tail: int = 200):
+    with LOCK:
+        lines = LOGS.get(bot_id, [])[-tail:]
+    return {"logs": lines}
+
+
+@app.get("/api/bots/{bot_id}/stream")
+async def stream_logs(bot_id: str, request: Request):
+    q: asyncio.Queue = asyncio.Queue()
+    with LOCK:
+        LOG_SUBS.setdefault(bot_id, []).append(q)
+        history = LOGS.get(bot_id, [])[-200:]
+
+    async def gen():
+        for entry in history:
+            yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    entry = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            with LOCK:
+                try:
+                    LOG_SUBS.get(bot_id, []).remove(q)
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ========== Files ==========
 @app.get("/api/bots/{bot_id}/files")
 async def list_files(bot_id: str):
     d = bot_dir(bot_id)
     if not d.exists():
         raise HTTPException(404, "البوت غير موجود")
-    files = []
-    for p in d.rglob("*"):
-        if p.is_file():
-            files.append({
-                "path": str(p.relative_to(d)),
-                "size": p.stat().st_size,
-            })
-    return {"files": files}
+
+    items = []
+    for p in sorted(d.rglob("*")):
+        rel = p.relative_to(d)
+        if p.is_dir():
+            items.append({"path": str(rel) + "/", "type": "dir"})
+        else:
+            items.append({"path": str(rel), "type": "file"})
+    return {"files": items}
 
 
 @app.get("/api/bots/{bot_id}/file")
 async def read_file(bot_id: str, path: str):
-    d = bot_dir(bot_id)
+    d = bot_dir(bot_id).resolve()
     target = (d / path).resolve()
-    if not str(target).startswith(str(d.resolve())):
+    if not str(target).startswith(str(d)):
         raise HTTPException(400, "مسار غير صالح")
     if not target.exists():
         raise HTTPException(404, "الملف غير موجود")
     return {"content": target.read_text(encoding="utf-8", errors="replace")}
 
 
-@app.post("/api/bots/{bot_id}/file")
+@app.put("/api/bots/{bot_id}/file")
 async def write_file(bot_id: str, request: Request):
     body = await request.json()
     path = body.get("path")
     content = body.get("content", "")
     if not path:
         raise HTTPException(400, "path مطلوب")
-    d = bot_dir(bot_id)
+    d = bot_dir(bot_id).resolve()
     target = (d / path).resolve()
-    if not str(target).startswith(str(d.resolve())):
+    if not str(target).startswith(str(d)):
         raise HTTPException(400, "مسار غير صالح")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return {"status": "saved"}
 
 
-@app.get("/api/bots/{bot_id}/logs")
-async def get_logs(bot_id: str, tail: int = 200):
-    with STATE_LOCK:
-        lines = LOGS.get(bot_id, [])[-tail:]
-    return {"logs": lines}
+@app.post("/api/bots/{bot_id}/file/create")
+async def create_file(bot_id: str, request: Request):
+    body = await request.json()
+    path = body.get("path")
+    is_dir = body.get("is_dir", False)
+    if not path:
+        raise HTTPException(400, "path مطلوب")
+    d = bot_dir(bot_id).resolve()
+    target = (d / path).resolve()
+    if not str(target).startswith(str(d)):
+        raise HTTPException(400, "مسار غير صالح")
+    if is_dir:
+        target.mkdir(parents=True, exist_ok=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch(exist_ok=True)
+    return {"status": "created", "path": path}
 
 
-@app.get("/api/bots/{bot_id}/logs/stream")
-async def stream_logs(bot_id: str, request: Request):
-    queue: asyncio.Queue = asyncio.Queue()
-
-    with STATE_LOCK:
-        LOG_SUBSCRIBERS.setdefault(bot_id, []).append(queue)
-        history = LOGS.get(bot_id, [])[-200:]
-
-    async def event_gen():
-        for line in history:
-            yield f"data: {json.dumps({'line': line}, ensure_ascii=False)}\n\n"
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    line = await asyncio.wait_for(queue.get(), timeout=15)
-                    yield f"data: {json.dumps({'line': line}, ensure_ascii=False)}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
-        finally:
-            with STATE_LOCK:
-                try:
-                    LOG_SUBSCRIBERS.get(bot_id, []).remove(queue)
-                except ValueError:
-                    pass
-
-    return StreamingResponse(
-        event_gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+@app.delete("/api/bots/{bot_id}/file")
+async def delete_file(bot_id: str, path: str):
+    d = bot_dir(bot_id).resolve()
+    target = (d / path).resolve()
+    if not str(target).startswith(str(d)):
+        raise HTTPException(400, "مسار غير صالح")
+    if not target.exists():
+        raise HTTPException(404, "الملف غير موجود")
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    return {"status": "deleted"}
 
 
 # ========== التشغيل ==========
