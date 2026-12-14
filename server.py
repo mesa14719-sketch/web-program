@@ -1,6 +1,16 @@
 """
-Bot Hoster - FastAPI Server
+Bot Hoster - FastAPI Server (Final)
 متوافق 100% مع index.html
+إصلاحات:
+  - async start_bot (لا RuntimeError: no running event loop)
+  - upload-files يطابق index.html (name, main_file, requirements, extras)
+  - endpoints المحرر: GET/PUT/POST create/DELETE
+  - /stream لـ SSE + /logs مع {ts,line,type}
+  - import-github
+  - metadata (name, created_at, entry_file) محفوظة في metadata.json
+  - python.py → main.py تلقائياً
+  - pip install requirements عند التشغيل
+  - حماية من path traversal
 """
 import os
 import sys
@@ -44,12 +54,14 @@ META: Dict[str, dict] = {}
 LOCK = threading.Lock()
 
 
-# ========== Metadata (name, created_at, entry_file) ==========
+# ========== Metadata ==========
 def load_meta():
     global META
     try:
         if META_FILE.exists():
             META = json.loads(META_FILE.read_text(encoding="utf-8"))
+        else:
+            META = {}
     except Exception:
         META = {}
 
@@ -65,19 +77,21 @@ def get_meta(bot_id: str) -> dict:
     d = BOTS_DIR / bot_id
     m = META.get(bot_id, {})
     entry = m.get("entry_file")
-    if not entry:
+    if not entry or not (d / entry).exists():
         if (d / "main.py").exists():
             entry = "main.py"
         elif (d / "python.py").exists():
             entry = "python.py"
         else:
             entry = "main.py"
+    proc = PROCS.get(bot_id)
+    status = "running" if (proc and proc.poll() is None) else "stopped"
     return {
         "id": bot_id,
         "name": m.get("name", bot_id),
         "created_at": m.get("created_at", datetime.utcnow().isoformat()),
         "entry_file": entry,
-        "status": "running" if (PROCS.get(bot_id) and PROCS[bot_id].poll() is None) else "stopped",
+        "status": status,
     }
 
 
@@ -99,7 +113,7 @@ def add_log(bot_id: str, line: str, type_: str = "out"):
 async def stream_output(bot_id: str, proc: subprocess.Popen):
     loop = asyncio.get_event_loop()
 
-    def reader(stream, prefix="", type_="out"):
+    def reader(stream, type_="out"):
         try:
             for raw in iter(stream.readline, b""):
                 if not raw:
@@ -108,7 +122,7 @@ async def stream_output(bot_id: str, proc: subprocess.Popen):
                     text = raw.decode("utf-8", errors="replace").rstrip("\n")
                 except Exception:
                     text = str(raw)
-                entry = {"ts": datetime.utcnow().isoformat(), "line": prefix + text, "type": type_}
+                entry = {"ts": datetime.utcnow().isoformat(), "line": text, "type": type_}
                 with LOCK:
                     LOGS.setdefault(bot_id, []).append(entry)
                     if len(LOGS[bot_id]) > 5000:
@@ -127,8 +141,8 @@ async def stream_output(bot_id: str, proc: subprocess.Popen):
             except Exception:
                 pass
 
-    threading.Thread(target=reader, args=(proc.stdout, "", "out"), daemon=True).start()
-    threading.Thread(target=reader, args=(proc.stderr, "", "err"), daemon=True).start()
+    threading.Thread(target=reader, args=(proc.stdout, "out"), daemon=True).start()
+    threading.Thread(target=reader, args=(proc.stderr, "err"), daemon=True).start()
 
     await loop.run_in_executor(None, proc.wait)
     add_log(bot_id, f"العملية توقفت (exit code: {proc.returncode})", "sys")
@@ -147,7 +161,7 @@ def safe_name(filename: str) -> str:
 
 
 def save_upload(d: Path, file: UploadFile) -> List[str]:
-    """يحفظ ملف أو يفك zip، يرجّع قائمة الملفات المحفوظة"""
+    """يحفظ ملف أو يفك zip. يرجّع قائمة ما تم حفظه."""
     name = safe_name(file.filename)
     content = file.file.read()
     if not content:
@@ -170,19 +184,19 @@ def save_upload(d: Path, file: UploadFile) -> List[str]:
 
 
 def ensure_entry_file(d: Path, preferred: Optional[str] = None) -> Optional[str]:
-    """يحدد entry_file: main.py أو python.py أو أول .py"""
+    """يضمن وجود main.py. يعيد اسم الـ entry."""
     if preferred and (d / preferred).exists():
         return preferred
     if (d / "main.py").exists():
         return "main.py"
     if (d / "python.py").exists():
-        # نسخه لـ main.py
         shutil.copy2(d / "python.py", d / "main.py")
         return "main.py"
     pys = sorted(d.glob("*.py"))
     if pys:
-        shutil.copy2(pys[0], d / "main.py")
-        return pys[0].name
+        if pys[0].name != "main.py":
+            shutil.copy2(pys[0], d / "main.py")
+        return "main.py"
     return None
 
 
@@ -210,11 +224,11 @@ async def list_bots():
 @app.post("/api/bots/upload-files")
 async def upload_files(request: Request):
     """
-    يقبل:
-      - name (اسم البوت)
-      - main_file (.py أو .zip)
-      - requirements (.txt اختياري)
-      - extras (ملفات إضافية متعددة اختياري)
+    يقبل (multipart/form-data):
+      - name          (اسم البوت)
+      - main_file     (.py أو .zip)
+      - requirements  (.txt — اختياري)
+      - extras        (ملفات إضافية — متعدد — اختياري)
     """
     content_type = request.headers.get("content-type", "")
     print(f"[upload] content-type: {content_type}")
@@ -251,15 +265,11 @@ async def upload_files(request: Request):
     d.mkdir(parents=True, exist_ok=True)
 
     saved = []
-
-    # main file
     saved += save_upload(d, main_file)
 
-    # requirements
     if requirements:
         saved += save_upload(d, requirements)
 
-    # extras
     for ex in extras:
         saved += save_upload(d, ex)
 
@@ -268,7 +278,6 @@ async def upload_files(request: Request):
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(400, "لا يوجد ملف .py داخل المرفقات")
 
-    # حفظ metadata
     load_meta()
     META[bot_id] = {
         "name": name,
@@ -289,7 +298,11 @@ async def upload_files(request: Request):
 
 @app.post("/api/bots/import-github")
 async def import_github(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "JSON غير صالح")
+
     name = (body.get("name") or "").strip()
     url = (body.get("url") or "").strip()
     branch = (body.get("branch") or "main").strip()
@@ -297,7 +310,6 @@ async def import_github(request: Request):
     if not name or not url:
         raise HTTPException(400, "name و url مطلوبان")
 
-    # تحويل رابط GitHub إلى raw
     url = url.rstrip("/")
     if url.endswith(".git"):
         url = url[:-4]
@@ -315,7 +327,6 @@ async def import_github(request: Request):
             zf.extractall(d)
         tmp_zip.unlink(missing_ok=True)
 
-        # نقل محتويات المجلد المستخرج إلى الجذر
         subdirs = [p for p in d.iterdir() if p.is_dir()]
         if len(subdirs) == 1:
             inner = subdirs[0]
@@ -361,10 +372,11 @@ async def start_bot(bot_id: str):
     # تثبيت requirements (إن وجدت)
     req = d / "requirements.txt"
     if req.exists():
+        add_log(bot_id, "تثبيت المتطلبات...", "sys")
         try:
             subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-q", "-r", str(req)],
-                cwd=str(d), timeout=120, check=False
+                cwd=str(d), timeout=180, check=False
             )
         except Exception as e:
             add_log(bot_id, f"pip install فشل: {e}", "err")
@@ -494,7 +506,7 @@ async def read_file(bot_id: str, path: str):
     target = (d / path).resolve()
     if not str(target).startswith(str(d)):
         raise HTTPException(400, "مسار غير صالح")
-    if not target.exists():
+    if not target.exists() or target.is_dir():
         raise HTTPException(404, "الملف غير موجود")
     return {"content": target.read_text(encoding="utf-8", errors="replace")}
 
@@ -551,5 +563,6 @@ async def delete_file(bot_id: str, path: str):
 
 # ========== التشغيل ==========
 if __name__ == "__main__":
+    load_meta()
     port = int(os.environ.get("PORT", "10000"))
     uvicorn.run(app, host="0.0.0.0", port=port)
