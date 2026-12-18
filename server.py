@@ -1,12 +1,14 @@
 """
-Bot Hoster - FastAPI Server (Fixed v2 + JWT Auth)
+Bot Hoster - FastAPI Server
+- No Auth (يفتح مباشرة)
+- IP Whitelist (اختياري عبر ALLOWED_IPS)
 """
-import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, hashlib, time, secrets
+import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, time
 from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime, timezone
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
@@ -16,19 +18,10 @@ BOTS_DIR = BASE_DIR / "bots"
 BOTS_DIR.mkdir(parents=True, exist_ok=True)
 META_FILE = BOTS_DIR / "metadata.json"
 
-# 🔐 بيانات الدخول — موحّدة lowercase
-ADMIN_EMAIL = "arrwarr234@gmail.com"
-ADMIN_PASS_HASH = hashlib.sha256(b"Arrwarr123").hexdigest()
+# 🛡️ IP Whitelist — اتركها فارغة لتعطيلها
+# مثال: ALLOWED_IPS=1.2.3.4,5.6.7.8
+ALLOWED_IPS = [ip.strip() for ip in os.environ.get("ALLOWED_IPS", "").split(",") if ip.strip()]
 
-# 🔑 سر الجلسات — ثابت عبر restarts
-SESSION_SECRET = os.environ.get("SESSION_SECRET", secrets.token_hex(32))
-SESSION_TTL = 3600 * 24 * 7  # 7 أيام
-
-SESSIONS: Dict[str, dict] = {}
-LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
-LOGIN_MAX_ATTEMPTS = 10          # زدناها شوي
-LOGIN_WINDOW = 300
-DISABLE_RATE_LIMIT = os.environ.get("DISABLE_RATE_LIMIT", "1") == "1"
 LOCK = threading.Lock()
 
 app = FastAPI(title="Bot Hoster")
@@ -41,57 +34,29 @@ app.add_middleware(
     expose_headers=["*"],
 )
 
+
+# ========== IP Whitelist Middleware ==========
+@app.middleware("http")
+async def restrict_ip(request: Request, call_next):
+    if ALLOWED_IPS:
+        client_ip = request.client.host if request.client else "unknown"
+        # دعم X-Forwarded-For خلف reverse proxy
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            client_ip = xff.split(",")[0].strip()
+        if client_ip not in ALLOWED_IPS:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": f"ممنوع — IP: {client_ip}"}
+            )
+    return await call_next(request)
+
+
 # ========== State ==========
 PROCS: Dict[str, subprocess.Popen] = {}
 LOGS: Dict[str, List[dict]] = {}
 LOG_SUBS: Dict[str, List[asyncio.Queue]] = {}
 META: Dict[str, dict] = {}
-
-
-# ========== Auth ==========
-def make_token() -> str:
-    return secrets.token_urlsafe(32)
-
-
-def check_login_rate(ip: str) -> bool:
-    if DISABLE_RATE_LIMIT:
-        return True
-    now = time.time()
-    with LOCK:
-        attempts = LOGIN_ATTEMPTS.get(ip, [])
-        attempts = [t for t in attempts if now - t < LOGIN_WINDOW]
-        LOGIN_ATTEMPTS[ip] = attempts
-        if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-            return False
-        attempts.append(now)
-        return True
-
-
-def _extract_token(request: Request) -> Optional[str]:
-    """يقرأ التوكن من: Authorization header أولاً، ثم cookie"""
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
-    if auth and auth.lower().startswith("bearer "):
-        return auth.split(" ", 1)[1].strip()
-    return request.cookies.get("session_token")
-
-
-def verify_session(request: Request) -> Optional[dict]:
-    token = _extract_token(request)
-    if not token:
-        return None
-    with LOCK:
-        s = SESSIONS.get(token)
-        if not s:
-            return None
-        if s["expires"] < time.time():
-            SESSIONS.pop(token, None)
-            return None
-        return s
-
-
-def require_auth(request: Request):
-    if not verify_session(request):
-        raise HTTPException(401, "يجب تسجيل الدخول أولاً")
 
 
 # ========== Helpers ==========
@@ -251,54 +216,6 @@ def is_safe_path(d: Path, target: Path) -> bool:
         return False
 
 
-# ========== Auth Routes ==========
-@app.post("/api/login")
-async def login(request: Request, response: Response):
-    client_ip = request.client.host if request.client else "unknown"
-    if not check_login_rate(client_ip):
-        raise HTTPException(429, "محاولات كثيرة — انتظر 5 دقائق")
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(400, "JSON غير صالح")
-
-    email = (body.get("email") or "").strip().lower()
-    password = body.get("password") or ""
-
-    # ✅ المقارنة موحّدة lowercase
-    if email != ADMIN_EMAIL.lower() or hashlib.sha256(password.encode()).hexdigest() != ADMIN_PASS_HASH:
-        raise HTTPException(401, "بيانات الدخول غير صحيحة")
-
-    token = make_token()
-    with LOCK:
-        SESSIONS[token] = {"email": email, "expires": time.time() + SESSION_TTL}
-
-    # ✅ نضع الكوكي + نرجع التوكن في JSON
-    response.set_cookie(
-        key="session_token", value=token, max_age=SESSION_TTL,
-        httponly=True, secure=False, samesite="none",
-    )
-    return {"ok": True, "email": email, "token": token, "expires_in": SESSION_TTL}
-
-
-@app.post("/api/logout")
-async def logout(request: Request, response: Response):
-    token = _extract_token(request)
-    if token:
-        with LOCK:
-            SESSIONS.pop(token, None)
-    response.delete_cookie("session_token")
-    return {"ok": True}
-
-
-@app.get("/api/me")
-async def me(request: Request):
-    s = verify_session(request)
-    if not s:
-        raise HTTPException(401, "غير مسجل")
-    return {"email": s["email"]}
-
-
 # ========== Pages ==========
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
@@ -309,10 +226,14 @@ async def index(request: Request):
         return HTMLResponse("<h1>Bot Hoster</h1>")
 
 
+@app.get("/api/me")
+async def me():
+    return {"email": "owner@local"}
+
+
 # ========== API ==========
 @app.get("/api/bots")
-async def list_bots(request: Request):
-    require_auth(request)
+async def list_bots():
     load_meta()
     bots = []
     if BOTS_DIR.exists():
@@ -325,13 +246,11 @@ async def list_bots(request: Request):
 
 @app.post("/api/bots/upload-files")
 async def upload_files(
-    request: Request,
     name: str = Form(...),
     main_file: UploadFile = File(...),
     requirements: Optional[UploadFile] = File(None),
     extras: List[UploadFile] = File(default=[]),
 ):
-    require_auth(request)
     bot_id = uuid.uuid4().hex[:12]
     d = bot_dir(bot_id)
     d.mkdir(parents=True, exist_ok=True)
@@ -354,7 +273,6 @@ async def upload_files(
 
 @app.post("/api/bots/import-github")
 async def import_github(request: Request):
-    require_auth(request)
     try:
         body = await request.json()
     except Exception:
@@ -402,8 +320,7 @@ async def import_github(request: Request):
 
 
 @app.post("/api/bots/{bot_id}/start")
-async def start_bot(bot_id: str, request: Request):
-    require_auth(request)
+async def start_bot(bot_id: str):
     d = bot_dir(bot_id)
     if not d.exists():
         raise HTTPException(404, "البوت غير موجود")
@@ -447,8 +364,7 @@ async def start_bot(bot_id: str, request: Request):
 
 
 @app.post("/api/bots/{bot_id}/stop")
-async def stop_bot(bot_id: str, request: Request):
-    require_auth(request)
+async def stop_bot(bot_id: str):
     with LOCK:
         proc = PROCS.get(bot_id)
     if not proc or proc.poll() is not None:
@@ -464,17 +380,15 @@ async def stop_bot(bot_id: str, request: Request):
 
 
 @app.post("/api/bots/{bot_id}/restart")
-async def restart_bot(bot_id: str, request: Request):
-    require_auth(request)
-    await stop_bot(bot_id, request)
+async def restart_bot(bot_id: str):
+    await stop_bot(bot_id)
     await asyncio.sleep(1)
-    return await start_bot(bot_id, request)
+    return await start_bot(bot_id)
 
 
 @app.delete("/api/bots/{bot_id}")
-async def delete_bot(bot_id: str, request: Request):
-    require_auth(request)
-    await stop_bot(bot_id, request)
+async def delete_bot(bot_id: str):
+    await stop_bot(bot_id)
     d = bot_dir(bot_id)
     if d.exists():
         shutil.rmtree(d)
@@ -488,8 +402,7 @@ async def delete_bot(bot_id: str, request: Request):
 
 
 @app.get("/api/bots/{bot_id}/logs")
-async def get_logs(bot_id: str, request: Request, tail: int = 200):
-    require_auth(request)
+async def get_logs(bot_id: str, tail: int = 200):
     with LOCK:
         lines = LOGS.get(bot_id, [])[-tail:]
     return {"logs": lines}
@@ -497,7 +410,6 @@ async def get_logs(bot_id: str, request: Request, tail: int = 200):
 
 @app.get("/api/bots/{bot_id}/stream")
 async def stream_logs(bot_id: str, request: Request):
-    require_auth(request)
     q: asyncio.Queue = asyncio.Queue()
     with LOCK:
         LOG_SUBS.setdefault(bot_id, []).append(q)
@@ -529,8 +441,7 @@ async def stream_logs(bot_id: str, request: Request):
 
 
 @app.get("/api/bots/{bot_id}/files")
-async def list_files(bot_id: str, request: Request):
-    require_auth(request)
+async def list_files(bot_id: str):
     d = bot_dir(bot_id)
     if not d.exists():
         raise HTTPException(404, "البوت غير موجود")
@@ -547,8 +458,7 @@ async def list_files(bot_id: str, request: Request):
 
 
 @app.get("/api/bots/{bot_id}/file")
-async def read_file(bot_id: str, request: Request, path: str):
-    require_auth(request)
+async def read_file(bot_id: str, path: str):
     d = bot_dir(bot_id)
     target = d / path
     if not is_safe_path(d, target):
@@ -560,7 +470,6 @@ async def read_file(bot_id: str, request: Request, path: str):
 
 @app.put("/api/bots/{bot_id}/file")
 async def write_file(bot_id: str, request: Request):
-    require_auth(request)
     body = await request.json()
     path = body.get("path")
     content = body.get("content", "")
@@ -577,7 +486,6 @@ async def write_file(bot_id: str, request: Request):
 
 @app.post("/api/bots/{bot_id}/file/create")
 async def create_file(bot_id: str, request: Request):
-    require_auth(request)
     body = await request.json()
     path = body.get("path")
     is_dir = body.get("is_dir", False)
@@ -596,8 +504,7 @@ async def create_file(bot_id: str, request: Request):
 
 
 @app.delete("/api/bots/{bot_id}/file")
-async def delete_file(bot_id: str, request: Request, path: str):
-    require_auth(request)
+async def delete_file(bot_id: str, path: str):
     d = bot_dir(bot_id)
     target = d / path
     if not is_safe_path(d, target):
@@ -614,5 +521,9 @@ async def delete_file(bot_id: str, request: Request, path: str):
 if __name__ == "__main__":
     load_meta()
     port = int(os.environ.get("PORT", "10000"))
-    print(f"🔐 Login: {ADMIN_EMAIL} / Arrwarr123")
+    print(f"🚀 Bot Hoster — port {port}")
+    if ALLOWED_IPS:
+        print(f"🛡️  IP Whitelist: {', '.join(ALLOWED_IPS)}")
+    else:
+        print("⚠️  لا توجد حماية IP — الموقع مفتوح للجميع")
     uvicorn.run(app, host="0.0.0.0", port=port)
