@@ -1,7 +1,7 @@
 """
 Bot Hoster - FastAPI Server
 - No Auth (يفتح مباشرة)
-- IP Whitelist مباشر في الكود
+- IP Whitelist (اختياري عبر ALLOWED_IPS)
 """
 import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, time
 from pathlib import Path
@@ -18,12 +18,10 @@ BOTS_DIR = BASE_DIR / "bots"
 BOTS_DIR.mkdir(parents=True, exist_ok=True)
 META_FILE = BOTS_DIR / "metadata.json"
 
-# 🛡️ IP Whitelist — ضع IP الخاص بك هنا
-# يمكنك إضافة أكثر من IP بفاصلة
-ALLOWED_IPS = [
-    "41.201.116.125",   # ← IP الخاص بك (استبدله)
-    # "197.200.11.44",  # ← IP احتياطي (اختياري)
-]
+# 🛡️ IP Whitelist — اتركها فارغة لتعطيلها
+# مثال: ALLOWED_IPS=1.2.3.4,5.6.7.8
+# أو ضع IP مباشرة: ALLOWED_IPS = ["41.201.116.125"]
+ALLOWED_IPS = [ip.strip() for ip in os.environ.get("ALLOWED_IPS", "").split(",") if ip.strip()]
 
 LOCK = threading.Lock()
 
