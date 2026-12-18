@@ -18,7 +18,7 @@ META_FILE = BOTS_DIR / "metadata.json"
 
 # 🔐 بيانات الدخول (غيّرها!)
 ADMIN_EMAIL = "Arrwarr234@gmail.com"
-ADMIN_PASS_HASH = hashlib.sha256(b"123").hexdigest()  # 123
+ADMIN_PASS_HASH = hashlib.sha256(b"Arrwarr123").hexdigest()  # 123
 SESSION_SECRET = secrets.token_hex(32)
 SESSION_TTL = 3600 * 24 * 7  # 7 أيام
 
