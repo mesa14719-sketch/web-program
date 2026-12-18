@@ -83,30 +83,6 @@ input,textarea{font-family:inherit}
 .btn-sm{padding:8px 14px;font-size:12px;border-radius:9px}
 .btn-icon{padding:10px;width:42px;height:42px;justify-content:center}
 
-.login-screen{
-  position:fixed;inset:0;z-index:9999;
-  background:var(--bg);
-  background-image:
-    radial-gradient(circle at 20% 10%, rgba(167,139,250,.15) 0%, transparent 40%),
-    radial-gradient(circle at 80% 90%, rgba(244,114,182,.15) 0%, transparent 40%);
-  display:flex;align-items:center;justify-content:center;padding:20px;
-}
-.login-box{
-  background:var(--bg2);border:1px solid var(--border2);
-  border-radius:20px;padding:36px;width:100%;max-width:420px;
-  box-shadow:var(--shadow-lg);
-}
-.login-box h2{
-  text-align:center;margin-bottom:24px;font-size:24px;font-weight:800;
-  background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;
-}
-.login-error{
-  margin-top:14px;padding:12px;border-radius:10px;
-  background:rgba(248,113,113,.15);border:1px solid rgba(248,113,113,.4);
-  color:#fca5a5;font-size:13px;text-align:center;display:none;
-}
-.login-error.show{display:block}
-
 .app{display:block;min-height:100vh}
 .topbar{
   display:flex;justify-content:space-between;align-items:center;
@@ -129,19 +105,6 @@ input,textarea{font-family:inherit}
 }
 .search-box input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(167,139,250,.15)}
 .search-box .icon{position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none}
-.user-badge{
-  display:flex;align-items:center;gap:10px;
-  padding:8px 14px;background:var(--bg3);
-  border:1px solid var(--border2);border-radius:24px;font-size:13px;
-}
-.user-badge .avatar{
-  width:30px;height:30px;border-radius:50%;
-  background:var(--grad);display:flex;align-items:center;justify-content:center;
-  color:white;font-weight:700;font-size:13px;
-  box-shadow:0 2px 8px rgba(167,139,250,.4);
-}
-.user-badge .email{color:var(--muted);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.admin-badge{font-size:10px;color:#1a1630;font-weight:800;padding:3px 8px;background:var(--warn);border-radius:6px}
 
 .content{padding:32px;max-width:1300px;margin:0 auto}
 .stats-row{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-bottom:32px}
@@ -342,43 +305,17 @@ input,textarea{font-family:inherit}
   .CodeMirror{height:360px!important}
   .modal{padding:24px;max-height:95vh}
   .search-box{order:3;max-width:none;flex:1 1 100%}
-  .user-badge .email{max-width:80px}
   .topbar{padding:16px}
 }
 </style>
 </head>
 <body data-theme="dark">
 
-<!-- ========== Login Screen ========== -->
-<div id="login-screen" class="login-screen">
-  <div class="login-box">
-    <h2>🔐 تسجيل الدخول</h2>
-    <div class="field" style="margin-bottom:18px">
-      <label style="display:block;font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:700">البريد</label>
-      <input type="email" id="login-email" placeholder="arrwarr234@gmail.com" autocomplete="username"
-             style="width:100%;background:var(--bg3);border:1px solid var(--border2);color:var(--text);padding:14px 16px;border-radius:12px;font-size:15px;outline:none">
-    </div>
-    <div class="field" style="margin-bottom:18px">
-      <label style="display:block;font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:700">كلمة المرور</label>
-      <input type="password" id="login-password" placeholder="••••••••" autocomplete="current-password"
-             style="width:100%;background:var(--bg3);border:1px solid var(--border2);color:var(--text);padding:14px 16px;border-radius:12px;font-size:15px;outline:none">
-    </div>
-    <button class="btn btn-primary btn-block" id="login-btn">دخول</button>
-    <div class="login-error" id="login-error"></div>
-  </div>
-</div>
-
-<div class="app hidden" id="app">
+<div class="app" id="app">
   <div class="topbar">
     <h1>لوحة التحكم<small id="greeting">مرحباً بك 👋</small></h1>
     <div class="topbar-actions">
-      <div class="user-badge">
-        <div class="avatar" id="user-avatar">A</div>
-        <span class="email" id="user-email">Admin</span>
-        <span class="admin-badge" id="admin-badge">👑 أدمن</span>
-      </div>
       <button class="btn btn-ghost btn-icon" onclick="toggleTheme()" id="theme-btn" title="ثيم">🌙</button>
-      <button class="btn btn-ghost btn-icon" onclick="logout()" title="خروج">🚪</button>
     </div>
     <div class="search-box">
       <input type="text" placeholder="ابحث عن بوت..." oninput="filterBots(this.value)">
@@ -542,12 +479,6 @@ input,textarea{font-family:inherit}
 const $ = id => document.getElementById(id);
 const API = '';
 
-// ========== Token Management (JWT) ==========
-function getToken(){ return localStorage.getItem('bh_token') || ''; }
-function setToken(t){ if (t) localStorage.setItem('bh_token', t); else localStorage.removeItem('bh_token'); }
-
-// ========== State ==========
-let currentUser = null;
 let bots = [];
 let currentBotId = null;
 let logsAbort = null;
@@ -574,22 +505,14 @@ function toast(msg, type='ok'){
   toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
-// ========== API helper (يرسل Bearer token) ==========
 async function api(path, opts={}){
   const headers = { ...(opts.headers || {}) };
-  const tk = getToken();
-  if (tk) headers['Authorization'] = 'Bearer ' + tk;
   if (!(opts.body instanceof FormData) && opts.body && !headers['Content-Type']){
     headers['Content-Type'] = 'application/json';
   }
-  const r = await fetch(API + path, { ...opts, headers, credentials: 'include' });
+  const r = await fetch(API + path, { ...opts, headers });
   let data = null;
   try { data = await r.json(); } catch {}
-  if (r.status === 401){
-    setToken(null);
-    showLoginScreen();
-    throw new Error('يجب تسجيل الدخول');
-  }
   if (!r.ok){
     const msg = (data && (data.detail || data.error)) || ('HTTP ' + r.status);
     throw new Error(msg);
@@ -597,22 +520,9 @@ async function api(path, opts={}){
   return data;
 }
 
-function showLoginScreen(){
-  $('login-screen').classList.remove('hidden');
-  $('app').classList.add('hidden');
-  currentUser = null;
-  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
-}
-
-function showApp(){
-  $('login-screen').classList.add('hidden');
-  $('app').classList.remove('hidden');
-}
-
 function openModal(id){ $(id).classList.add('show'); }
 function closeModal(id){ $(id).classList.remove('show'); }
 
-// ========== Theme ==========
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme', t);
   localStorage.setItem('theme', t);
@@ -626,108 +536,18 @@ function toggleTheme(){
 }
 applyTheme(localStorage.getItem('theme') || 'dark');
 
-// ========== Auth ==========
-async function checkAuth(){
-  const tk = getToken();
-  if (!tk){
-    showLoginScreen();
-    return false;
-  }
-  try {
-    const r = await fetch('/api/me', {
-      credentials: 'include',
-      headers: { 'Authorization': 'Bearer ' + tk }
-    });
-    if (r.ok){
-      const data = await r.json();
-      currentUser = { email: data.email, is_admin: true };
-      $('user-email').textContent = data.email;
-      $('user-avatar').textContent = (data.email || 'A')[0].toUpperCase();
-      showApp();
-      await loadBots();
-      startPolling();
-      return true;
-    }
-  } catch(e){}
-  setToken(null);
-  showLoginScreen();
-  return false;
-}
-
-async function logout(){
-  try {
-    await fetch('/api/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Authorization': 'Bearer ' + getToken() }
-    });
-  } catch(e){}
-  setToken(null);
-  location.reload();
-}
-
-$('login-btn').addEventListener('click', async () => {
-  const email = $('login-email').value.trim();
-  const password = $('login-password').value;
-  if (!email || !password){
-    $('login-error').textContent = 'املأ الحقول';
-    $('login-error').classList.add('show');
-    return;
-  }
-  $('login-btn').disabled = true;
-  $('login-btn').textContent = 'جارٍ...';
-  try {
-    const r = await fetch('/api/login', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password })
-    });
-    if (r.ok){
-      const data = await r.json();
-      if (data.token) setToken(data.token);
-      $('login-error').classList.remove('show');
-      await checkAuth();
-    } else {
-      let data = {};
-      try { data = await r.json(); } catch {}
-      $('login-error').textContent = data.detail || 'فشل الدخول';
-      $('login-error').classList.add('show');
-    }
-  } catch(e){
-    $('login-error').textContent = 'خطأ في الاتصال';
-    $('login-error').classList.add('show');
-  } finally {
-    $('login-btn').disabled = false;
-    $('login-btn').textContent = 'دخول';
-  }
-});
-
-$('login-password').addEventListener('keydown', e => {
-  if (e.key === 'Enter') $('login-btn').click();
-});
-$('login-email').addEventListener('keydown', e => {
-  if (e.key === 'Enter') $('login-password').focus();
-});
-
-// ========== Polling ==========
 function startPolling(){
   if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => {
-    if (currentUser) loadBots();
-  }, 8000);
+  pollTimer = setInterval(() => loadBots(), 8000);
 }
 
-// ========== Bots ==========
 async function loadBots(){
-  if (!currentUser) return;
   try {
     const d = await api('/api/bots');
     bots = d.bots || [];
     renderBots();
   } catch(e){
-    // 401 handled by api()
-    if (e.message !== 'يجب تسجيل الدخول') console.error(e);
+    console.error(e);
   }
 }
 
@@ -785,7 +605,6 @@ function renderBots(){
   `).join('');
 }
 
-// ========== Event delegation ==========
 document.addEventListener('click', e => {
   const actBtn = e.target.closest('[data-act]');
   if (actBtn){
@@ -849,7 +668,6 @@ function confirmDelete(id, name){
   openModal('confirm-modal');
 }
 
-// ========== Upload ==========
 function switchUploadTab(which){
   $('utab-files').classList.toggle('active', which === 'files');
   $('utab-github').classList.toggle('active', which === 'github');
@@ -935,7 +753,6 @@ function resetUpload(){
   $('f-extra').value = '';
 }
 
-// ========== Logs ==========
 async function openLogs(id, name){
   currentBotId = id;
   $('logs-title').textContent = '📋 ' + name;
@@ -952,11 +769,7 @@ async function openLogs(id, name){
 
 async function streamLogs(id, signal){
   try {
-    const r = await fetch(`/api/bots/${id}/stream`, {
-      credentials: 'include',
-      headers: { 'Authorization': 'Bearer ' + getToken() },
-      signal
-    });
+    const r = await fetch(`/api/bots/${id}/stream`, { signal });
     if (!r.ok) throw new Error('stream failed');
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
@@ -994,7 +807,6 @@ function closeLogs(){
   closeModal('logs-modal');
 }
 
-// ========== Editor ==========
 async function openEditor(id, name){
   currentBotId = id;
   currentFilePath = null;
@@ -1042,7 +854,6 @@ async function loadFileTree(){
   } catch(e){ toast(e.message, 'err'); }
 }
 
-// file tree click via delegation
 $('file-tree').addEventListener('click', e => {
   const item = e.target.closest('.file-item');
   if (!item || item.dataset.isdir === 'true') return;
@@ -1142,14 +953,14 @@ function closeEditor(){
   currentBotId = null;
 }
 
-// ========== Init ==========
 (async function init(){
   await new Promise(r => {
     if (typeof CodeMirror !== 'undefined') return r();
     const i = setInterval(() => { if (typeof CodeMirror !== 'undefined'){ clearInterval(i); r(); } }, 100);
     setTimeout(() => { clearInterval(i); r(); }, 3000);
   });
-  await checkAuth();
+  await loadBots();
+  startPolling();
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape'){
