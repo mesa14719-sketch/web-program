@@ -355,7 +355,7 @@ input,textarea{font-family:inherit}
     <h2>🔐 تسجيل الدخول</h2>
     <div class="field" style="margin-bottom:18px">
       <label style="display:block;font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:700">البريد</label>
-      <input type="email" id="login-email" placeholder="admin@ibrahim.local" autocomplete="username"
+      <input type="email" id="login-email" placeholder="arrwarr234@gmail.com" autocomplete="username"
              style="width:100%;background:var(--bg3);border:1px solid var(--border2);color:var(--text);padding:14px 16px;border-radius:12px;font-size:15px;outline:none">
     </div>
     <div class="field" style="margin-bottom:18px">
@@ -409,9 +409,9 @@ input,textarea{font-family:inherit}
     </div>
 
     <div class="filters">
-      <button class="filter-btn active" onclick="setFilter('all', this)">الكل</button>
-      <button class="filter-btn" onclick="setFilter('running', this)">يعمل</button>
-      <button class="filter-btn" onclick="setFilter('stopped', this)">متوقف</button>
+      <button class="filter-btn active" data-filter="all">الكل</button>
+      <button class="filter-btn" data-filter="running">يعمل</button>
+      <button class="filter-btn" data-filter="stopped">متوقف</button>
     </div>
 
     <div class="bots-grid" id="bots-grid"></div>
@@ -542,7 +542,11 @@ input,textarea{font-family:inherit}
 const $ = id => document.getElementById(id);
 const API = '';
 
-let token = '';
+// ========== Token Management (JWT) ==========
+function getToken(){ return localStorage.getItem('bh_token') || ''; }
+function setToken(t){ if (t) localStorage.setItem('bh_token', t); else localStorage.removeItem('bh_token'); }
+
+// ========== State ==========
 let currentUser = null;
 let bots = [];
 let currentBotId = null;
@@ -552,6 +556,7 @@ let currentFilePath = null;
 let uploadState = { main: null, req: null, extras: [] };
 let currentFilter = 'all';
 let currentSearch = '';
+let pollTimer = null;
 
 function escapeHtml(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -569,8 +574,11 @@ function toast(msg, type='ok'){
   toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
+// ========== API helper (يرسل Bearer token) ==========
 async function api(path, opts={}){
-  const headers = opts.headers || {};
+  const headers = { ...(opts.headers || {}) };
+  const tk = getToken();
+  if (tk) headers['Authorization'] = 'Bearer ' + tk;
   if (!(opts.body instanceof FormData) && opts.body && !headers['Content-Type']){
     headers['Content-Type'] = 'application/json';
   }
@@ -578,9 +586,8 @@ async function api(path, opts={}){
   let data = null;
   try { data = await r.json(); } catch {}
   if (r.status === 401){
-    $('login-screen').classList.remove('hidden');
-    $('app').classList.add('hidden');
-    currentUser = null;
+    setToken(null);
+    showLoginScreen();
     throw new Error('يجب تسجيل الدخول');
   }
   if (!r.ok){
@@ -590,13 +597,27 @@ async function api(path, opts={}){
   return data;
 }
 
+function showLoginScreen(){
+  $('login-screen').classList.remove('hidden');
+  $('app').classList.add('hidden');
+  currentUser = null;
+  if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+}
+
+function showApp(){
+  $('login-screen').classList.add('hidden');
+  $('app').classList.remove('hidden');
+}
+
 function openModal(id){ $(id).classList.add('show'); }
 function closeModal(id){ $(id).classList.remove('show'); }
 
+// ========== Theme ==========
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme', t);
   localStorage.setItem('theme', t);
-  $('theme-btn').textContent = t === 'light' ? '☀️' : '🌙';
+  const tb = $('theme-btn');
+  if (tb) tb.textContent = t === 'light' ? '☀️' : '🌙';
   if (editor) editor.setOption('theme', t === 'dark' ? 'material-darker' : 'default');
 }
 function toggleTheme(){
@@ -605,30 +626,43 @@ function toggleTheme(){
 }
 applyTheme(localStorage.getItem('theme') || 'dark');
 
+// ========== Auth ==========
 async function checkAuth(){
+  const tk = getToken();
+  if (!tk){
+    showLoginScreen();
+    return false;
+  }
   try {
-    const r = await fetch('/api/me', { credentials: 'include' });
+    const r = await fetch('/api/me', {
+      credentials: 'include',
+      headers: { 'Authorization': 'Bearer ' + tk }
+    });
     if (r.ok){
       const data = await r.json();
       currentUser = { email: data.email, is_admin: true };
       $('user-email').textContent = data.email;
       $('user-avatar').textContent = (data.email || 'A')[0].toUpperCase();
-      $('login-screen').classList.add('hidden');
-      $('app').classList.remove('hidden');
+      showApp();
       await loadBots();
+      startPolling();
       return true;
     }
   } catch(e){}
-  $('login-screen').classList.remove('hidden');
-  $('app').classList.add('hidden');
-  currentUser = null;
+  setToken(null);
+  showLoginScreen();
   return false;
 }
 
 async function logout(){
   try {
-    await fetch('/api/logout', { method: 'POST', credentials: 'include' });
+    await fetch('/api/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Authorization': 'Bearer ' + getToken() }
+    });
   } catch(e){}
+  setToken(null);
   location.reload();
 }
 
@@ -650,11 +684,14 @@ $('login-btn').addEventListener('click', async () => {
       body: JSON.stringify({ email, password })
     });
     if (r.ok){
+      const data = await r.json();
+      if (data.token) setToken(data.token);
       $('login-error').classList.remove('show');
       await checkAuth();
     } else {
-      const data = await r.json();
-      $('login-error').textContent = data.detail || 'فشل';
+      let data = {};
+      try { data = await r.json(); } catch {}
+      $('login-error').textContent = data.detail || 'فشل الدخول';
       $('login-error').classList.add('show');
     }
   } catch(e){
@@ -669,14 +706,28 @@ $('login-btn').addEventListener('click', async () => {
 $('login-password').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('login-btn').click();
 });
+$('login-email').addEventListener('keydown', e => {
+  if (e.key === 'Enter') $('login-password').focus();
+});
 
+// ========== Polling ==========
+function startPolling(){
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (currentUser) loadBots();
+  }, 8000);
+}
+
+// ========== Bots ==========
 async function loadBots(){
+  if (!currentUser) return;
   try {
     const d = await api('/api/bots');
     bots = d.bots || [];
     renderBots();
   } catch(e){
-    console.error(e);
+    // 401 handled by api()
+    if (e.message !== 'يجب تسجيل الدخول') console.error(e);
   }
 }
 
@@ -689,7 +740,7 @@ function renderBots(){
   $('stat-running').textContent = running;
   $('stat-stopped').textContent = stopped;
 
-  let filtered = bots.filter(b => {
+  const filtered = bots.filter(b => {
     if (currentFilter === 'running' && b.status !== 'running') return false;
     if (currentFilter === 'stopped' && b.status !== 'stopped') return false;
     if (currentSearch && !b.name.toLowerCase().includes(currentSearch.toLowerCase())) return false;
@@ -722,22 +773,46 @@ function renderBots(){
       <div class="bot-stats">
         <div class="stat">📅 <b>${new Date(b.created_at).toLocaleDateString('ar-EG')}</b></div>
       </div>
-      <div class="bot-actions">
+      <div class="bot-actions" data-bot-id="${escapeHtml(b.id)}" data-bot-name="${escapeHtml(b.name)}">
         ${b.status === 'running'
-          ? `<button class="btn-red" onclick="stopBot('${b.id}')">⏹ إيقاف</button>`
-          : `<button class="btn-green" onclick="startBot('${b.id}')">▶️ تشغيل</button>`}
-        <button class="btn-purple" onclick="openLogs('${b.id}', '${escapeHtml(b.name)}')">📋 سجل</button>
-        <button class="btn-blue" onclick="openEditor('${b.id}', '${escapeHtml(b.name)}')">📝 محرر</button>
-        <button class="btn-orange" onclick="confirmDelete('${b.id}', '${escapeHtml(b.name)}')">🗑 حذف</button>
+          ? `<button class="btn-red" data-act="stop">⏹ إيقاف</button>`
+          : `<button class="btn-green" data-act="start">▶️ تشغيل</button>`}
+        <button class="btn-purple" data-act="logs">📋 سجل</button>
+        <button class="btn-blue" data-act="editor">📝 محرر</button>
+        <button class="btn-orange" data-act="delete">🗑 حذف</button>
       </div>
     </div>
   `).join('');
 }
 
+// ========== Event delegation ==========
+document.addEventListener('click', e => {
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn){
+    const wrap = actBtn.closest('[data-bot-id]');
+    if (wrap){
+      const id = wrap.dataset.botId;
+      const name = wrap.dataset.botName || '';
+      const act = actBtn.dataset.act;
+      if (act === 'start') startBot(id);
+      else if (act === 'stop') stopBot(id);
+      else if (act === 'logs') openLogs(id, name);
+      else if (act === 'editor') openEditor(id, name);
+      else if (act === 'delete') confirmDelete(id, name);
+    }
+    return;
+  }
+  const fbtn = e.target.closest('.filter-btn');
+  if (fbtn){
+    setFilter(fbtn.dataset.filter, fbtn);
+    return;
+  }
+});
+
 function setFilter(f, el){
   currentFilter = f;
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-  el.classList.add('active');
+  if (el) el.classList.add('active');
   renderBots();
 }
 
@@ -774,6 +849,7 @@ function confirmDelete(id, name){
   openModal('confirm-modal');
 }
 
+// ========== Upload ==========
 function switchUploadTab(which){
   $('utab-files').classList.toggle('active', which === 'files');
   $('utab-github').classList.toggle('active', which === 'github');
@@ -854,8 +930,12 @@ function resetUpload(){
     $('drop-' + w + '-text').textContent = w === 'main' ? 'اسحب الملف أو اضغط للاختيار' : (w === 'req' ? 'اختياري' : 'اختياري — متعددة');
   });
   $('extras-list').innerHTML = '';
+  $('f-main').value = '';
+  $('f-req').value = '';
+  $('f-extra').value = '';
 }
 
+// ========== Logs ==========
 async function openLogs(id, name){
   currentBotId = id;
   $('logs-title').textContent = '📋 ' + name;
@@ -874,8 +954,10 @@ async function streamLogs(id, signal){
   try {
     const r = await fetch(`/api/bots/${id}/stream`, {
       credentials: 'include',
+      headers: { 'Authorization': 'Bearer ' + getToken() },
       signal
     });
+    if (!r.ok) throw new Error('stream failed');
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -912,6 +994,7 @@ function closeLogs(){
   closeModal('logs-modal');
 }
 
+// ========== Editor ==========
 async function openEditor(id, name){
   currentBotId = id;
   currentFilePath = null;
@@ -934,7 +1017,9 @@ async function openEditor(id, name){
     });
   }
   openModal('editor-modal');
+  requestAnimationFrame(() => { if (editor) editor.refresh(); });
   await loadFileTree();
+  setTimeout(() => { if (editor) editor.refresh(); }, 200);
 }
 
 async function loadFileTree(){
@@ -949,12 +1034,20 @@ async function loadFileTree(){
       const isDir = f.type === 'dir';
       const name = f.path.replace(/\/$/, '').split('/').pop();
       const icon = isDir ? '📁' : fileIcon(name);
-      return `<div class="file-item ${isDir ? 'dir' : ''}" data-path="${escapeHtml(f.path)}" ${isDir ? '' : `onclick="openFile('${escapeHtml(f.path)}')"`}>
+      const cls = 'file-item' + (isDir ? ' dir' : '');
+      return `<div class="${cls}" data-path="${escapeHtml(f.path)}" data-isdir="${isDir}">
         <span>${icon}</span><span>${escapeHtml(name)}</span>
       </div>`;
     }).join('');
   } catch(e){ toast(e.message, 'err'); }
 }
+
+// file tree click via delegation
+$('file-tree').addEventListener('click', e => {
+  const item = e.target.closest('.file-item');
+  if (!item || item.dataset.isdir === 'true') return;
+  openFile(item.dataset.path);
+});
 
 function fileIcon(name){
   const ext = name.split('.').pop().toLowerCase();
@@ -1049,6 +1142,7 @@ function closeEditor(){
   currentBotId = null;
 }
 
+// ========== Init ==========
 (async function init(){
   await new Promise(r => {
     if (typeof CodeMirror !== 'undefined') return r();
@@ -1056,7 +1150,6 @@ function closeEditor(){
     setTimeout(() => { clearInterval(i); r(); }, 3000);
   });
   await checkAuth();
-  setInterval(() => { if (currentUser) loadBots(); }, 8000);
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape'){
