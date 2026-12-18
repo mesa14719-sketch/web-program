@@ -1,16 +1,12 @@
 """
-Bot Hoster - FastAPI Server (Fixed + Auth)
-- كل الثغرات مُصلحة
-- تسجيل دخول مطلوب (admin/123)
-- Rate limit للـ login
-- Session token via cookie
+Bot Hoster - FastAPI Server (Fixed + Auth + Design)
 """
-import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, hmac, hashlib, time, secrets
+import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, hashlib, time, secrets
 from pathlib import Path
 from typing import Optional, Dict, List
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
@@ -23,23 +19,17 @@ META_FILE = BOTS_DIR / "metadata.json"
 # 🔐 بيانات الدخول (غيّرها!)
 ADMIN_EMAIL = "Arrwarr234@gmail.com"
 ADMIN_PASS_HASH = hashlib.sha256(b"123").hexdigest()  # 123
-SESSION_SECRET = secrets.token_hex(32)  # يتغير كل restart
+SESSION_SECRET = secrets.token_hex(32)
 SESSION_TTL = 3600 * 24 * 7  # 7 أيام
 
-SESSIONS: Dict[str, dict] = {}  # token -> {email, expires}
-LOGIN_ATTEMPTS: Dict[str, List[float]] = {}  # ip -> list of timestamps
+SESSIONS: Dict[str, dict] = {}
+LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
 LOGIN_MAX_ATTEMPTS = 5
-LOGIN_WINDOW = 300  # 5 دقائق
+LOGIN_WINDOW = 300
 LOCK = threading.Lock()
 
 app = FastAPI(title="Bot Hoster")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 # ========== State ==========
 PROCS: Dict[str, subprocess.Popen] = {}
@@ -190,7 +180,6 @@ def safe_name(filename: str) -> str:
 
 
 async def save_upload(d: Path, file: UploadFile) -> List[str]:
-    """async — بدون حجب event loop"""
     name = safe_name(file.filename)
     content = await file.read()
     if not content:
@@ -201,7 +190,6 @@ async def save_upload(d: Path, file: UploadFile) -> List[str]:
         try:
             with zipfile.ZipFile(dest, "r") as zf:
                 for member in zf.namelist():
-                    # منع path traversal داخل zip
                     if ".." in member or member.startswith("/"):
                         continue
                     zf.extract(member, d)
@@ -231,11 +219,8 @@ def ensure_entry_file(d: Path, preferred: Optional[str] = None) -> Optional[str]
 
 
 def is_safe_path(d: Path, target: Path) -> bool:
-    """منع path traversal — يتحقق إن target داخل d"""
     try:
-        d_resolved = d.resolve()
-        t_resolved = target.resolve()
-        return t_resolved.is_relative_to(d_resolved)
+        return target.resolve().is_relative_to(d.resolve())
     except Exception:
         return False
 
@@ -243,37 +228,23 @@ def is_safe_path(d: Path, target: Path) -> bool:
 # ========== Auth Routes ==========
 @app.post("/api/login")
 async def login(request: Request, response: Response):
-    """تسجيل الدخول — admin@ibrahim.local / 123"""
     client_ip = request.client.host if request.client else "unknown"
-
     if not check_login_rate(client_ip):
         raise HTTPException(429, "محاولات كثيرة — انتظر 5 دقائق")
-
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(400, "JSON غير صالح")
-
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
-
     if email != ADMIN_EMAIL or hashlib.sha256(password.encode()).hexdigest() != ADMIN_PASS_HASH:
         raise HTTPException(401, "بيانات الدخول غير صحيحة")
-
     token = make_token()
     with LOCK:
-        SESSIONS[token] = {
-            "email": email,
-            "expires": time.time() + SESSION_TTL,
-        }
-
+        SESSIONS[token] = {"email": email, "expires": time.time() + SESSION_TTL}
     response.set_cookie(
-        key="session_token",
-        value=token,
-        max_age=SESSION_TTL,
-        httponly=True,
-        secure=False,  # على Render: True
-        samesite="lax",
+        key="session_token", value=token, max_age=SESSION_TTL,
+        httponly=True, secure=False, samesite="lax",
     )
     return {"ok": True, "email": email}
 
@@ -299,9 +270,6 @@ async def me(request: Request):
 # ========== Pages ==========
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    # إذا مش مسجل → صفحة login
-    if not verify_session(request):
-        return HTMLResponse(LOGIN_HTML)
     f = BASE_DIR / "index.html"
     try:
         return HTMLResponse(f.read_text(encoding="utf-8")) if f.exists() else HTMLResponse("<h1>Bot Hoster</h1>")
@@ -309,7 +277,7 @@ async def index(request: Request):
         return HTMLResponse("<h1>Bot Hoster</h1>")
 
 
-# ========== API — محمي بـ auth ==========
+# ========== API ==========
 @app.get("/api/bots")
 async def list_bots(request: Request):
     require_auth(request)
@@ -335,7 +303,6 @@ async def upload_files(
     bot_id = uuid.uuid4().hex[:12]
     d = bot_dir(bot_id)
     d.mkdir(parents=True, exist_ok=True)
-
     saved = []
     saved += await save_upload(d, main_file)
     if requirements and requirements.filename:
@@ -343,12 +310,10 @@ async def upload_files(
     for ex in (extras or []):
         if ex and ex.filename:
             saved += await save_upload(d, ex)
-
     entry = ensure_entry_file(d)
     if not entry:
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(400, "لا يوجد ملف .py داخل المرفقات")
-
     load_meta()
     META[bot_id] = {"name": name, "created_at": now_iso(), "entry_file": entry}
     save_meta()
@@ -367,7 +332,6 @@ async def import_github(request: Request):
     branch = (body.get("branch") or "main").strip()
     if not name or not url:
         raise HTTPException(400, "name و url مطلوبان")
-    # SSRF protection
     if not url.startswith("https://github.com/"):
         raise HTTPException(400, "الرابط يجب أن يكون https://github.com/...")
     url = url.rstrip("/")
@@ -615,108 +579,8 @@ async def delete_file(bot_id: str, request: Request, path: str):
     return {"status": "deleted"}
 
 
-# ========== Login Page HTML ==========
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>تسجيل الدخول</title>
-<style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  font-family: 'Segoe UI', Tahoma, sans-serif;
-  background: linear-gradient(135deg, #1a1d24 0%, #0a4d9c 100%);
-  min-height: 100vh; display: flex; align-items: center; justify-content: center;
-  padding: 20px; color: #e8ecf3;
-}
-.card {
-  background: #1c1f2b; border-radius: 16px; padding: 36px;
-  width: 100%; max-width: 420px;
-  box-shadow: 0 20px 60px rgba(0,0,0,.4);
-}
-h1 { text-align: center; font-size: 20px; margin-bottom: 24px; color: #8b9dc3; }
-.field { margin-bottom: 16px; }
-label { display: block; font-size: 13px; color: #9ba4b5; margin-bottom: 6px; font-weight: 600; }
-input {
-  width: 100%; padding: 14px 16px; background: #2a2f3a;
-  border: 1px solid rgba(255,255,255,.1); border-radius: 10px;
-  color: #e8ecf3; font-size: 15px; outline: none; transition: .2s;
-}
-input:focus { border-color: #8b9dc3; background: #2d3340; }
-button {
-  width: 100%; padding: 14px; background: #8b9dc3; color: white;
-  border: none; border-radius: 10px; font-size: 15px; font-weight: 700;
-  cursor: pointer; transition: .2s; margin-top: 8px;
-}
-button:hover { background: #a8b8d8; }
-button:disabled { opacity: .5; cursor: not-allowed; }
-.error {
-  margin-top: 16px; padding: 12px; border-radius: 10px;
-  background: rgba(217,119,119,.15); border: 1px solid rgba(217,119,119,.4);
-  color: #e8a4a4; font-size: 14px; text-align: center;
-  display: none;
-}
-.error.show { display: block; }
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>🔐 تسجيل الدخول</h1>
-  <div class="field">
-    <label>البريد الإلكتروني</label>
-    <input type="email" id="email" placeholder="admin@ibrahim.local" autocomplete="username">
-  </div>
-  <div class="field">
-    <label>كلمة المرور</label>
-    <input type="password" id="password" placeholder="••••••••" autocomplete="current-password">
-  </div>
-  <button id="loginBtn">دخول</button>
-  <div class="error" id="error"></div>
-</div>
-<script>
-const $ = id => document.getElementById(id);
-$('loginBtn').onclick = async () => {
-  const email = $('email').value.trim();
-  const password = $('password').value;
-  if (!email || !password) {
-    $('error').textContent = 'املأ الحقول';
-    $('error').className = 'error show';
-    return;
-  }
-  $('loginBtn').disabled = true;
-  $('loginBtn').textContent = 'جارٍ...';
-  try {
-    const r = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password })
-    });
-    const data = await r.json();
-    if (!r.ok) {
-      $('error').textContent = data.detail || 'فشل الدخول';
-      $('error').className = 'error show';
-      $('loginBtn').disabled = false;
-      $('loginBtn').textContent = 'دخول';
-      return;
-    }
-    location.reload();
-  } catch(e) {
-    $('error').textContent = 'خطأ: ' + e.message;
-    $('error').className = 'error show';
-    $('loginBtn').disabled = false;
-    $('loginBtn').textContent = 'دخول';
-  }
-};
-$('password').onkeydown = e => { if (e.key === 'Enter') $('loginBtn').click(); };
-</script>
-</body>
-</html>"""
-
-
 if __name__ == "__main__":
     load_meta()
     port = int(os.environ.get("PORT", "10000"))
     print(f"🔐 Login: {ADMIN_EMAIL} / 123")
-    print(f"🌐 http://0.0.0.0:{port}")
     uvicorn.run(app, host="0.0.0.0", port=port)
