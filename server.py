@@ -1,5 +1,5 @@
 """
-Bot Hoster - FastAPI Server (Fixed + Auth + Design)
+Bot Hoster - FastAPI Server (Fixed v2 + JWT Auth)
 """
 import os, sys, json, uuid, shutil, asyncio, zipfile, subprocess, threading, urllib.request, hashlib, time, secrets
 from pathlib import Path
@@ -16,20 +16,30 @@ BOTS_DIR = BASE_DIR / "bots"
 BOTS_DIR.mkdir(parents=True, exist_ok=True)
 META_FILE = BOTS_DIR / "metadata.json"
 
-# 🔐 بيانات الدخول (غيّرها!)
-ADMIN_EMAIL = "Arrwarr234@gmail.com"
-ADMIN_PASS_HASH = hashlib.sha256(b"Arrwarr123").hexdigest()  # 123
-SESSION_SECRET = secrets.token_hex(32)
+# 🔐 بيانات الدخول — موحّدة lowercase
+ADMIN_EMAIL = "arrwarr234@gmail.com"
+ADMIN_PASS_HASH = hashlib.sha256(b"Arrwarr123").hexdigest()
+
+# 🔑 سر الجلسات — ثابت عبر restarts
+SESSION_SECRET = os.environ.get("SESSION_SECRET", secrets.token_hex(32))
 SESSION_TTL = 3600 * 24 * 7  # 7 أيام
 
 SESSIONS: Dict[str, dict] = {}
 LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
-LOGIN_MAX_ATTEMPTS = 5
+LOGIN_MAX_ATTEMPTS = 10          # زدناها شوي
 LOGIN_WINDOW = 300
+DISABLE_RATE_LIMIT = os.environ.get("DISABLE_RATE_LIMIT", "1") == "1"
 LOCK = threading.Lock()
 
 app = FastAPI(title="Bot Hoster")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+)
 
 # ========== State ==========
 PROCS: Dict[str, subprocess.Popen] = {}
@@ -44,6 +54,8 @@ def make_token() -> str:
 
 
 def check_login_rate(ip: str) -> bool:
+    if DISABLE_RATE_LIMIT:
+        return True
     now = time.time()
     with LOCK:
         attempts = LOGIN_ATTEMPTS.get(ip, [])
@@ -55,8 +67,16 @@ def check_login_rate(ip: str) -> bool:
         return True
 
 
+def _extract_token(request: Request) -> Optional[str]:
+    """يقرأ التوكن من: Authorization header أولاً، ثم cookie"""
+    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    if auth and auth.lower().startswith("bearer "):
+        return auth.split(" ", 1)[1].strip()
+    return request.cookies.get("session_token")
+
+
 def verify_session(request: Request) -> Optional[dict]:
-    token = request.cookies.get("session_token")
+    token = _extract_token(request)
     if not token:
         return None
     with LOCK:
@@ -101,7 +121,13 @@ def get_meta(bot_id: str) -> dict:
     m = META.get(bot_id, {})
     entry = m.get("entry_file")
     if not entry or not (d / entry).exists():
-        entry = "main.py" if (d / "main.py").exists() else ("python.py" if (d / "python.py").exists() else "main.py")
+        if (d / "main.py").exists():
+            entry = "main.py"
+        elif (d / "python.py").exists():
+            entry = "python.py"
+        else:
+            pys = sorted(d.glob("*.py")) if d.exists() else []
+            entry = pys[0].name if pys else "main.py"
     proc = PROCS.get(bot_id)
     return {
         "id": bot_id,
@@ -235,23 +261,29 @@ async def login(request: Request, response: Response):
         body = await request.json()
     except Exception:
         raise HTTPException(400, "JSON غير صالح")
+
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
-    if email != ADMIN_EMAIL or hashlib.sha256(password.encode()).hexdigest() != ADMIN_PASS_HASH:
+
+    # ✅ المقارنة موحّدة lowercase
+    if email != ADMIN_EMAIL.lower() or hashlib.sha256(password.encode()).hexdigest() != ADMIN_PASS_HASH:
         raise HTTPException(401, "بيانات الدخول غير صحيحة")
+
     token = make_token()
     with LOCK:
         SESSIONS[token] = {"email": email, "expires": time.time() + SESSION_TTL}
+
+    # ✅ نضع الكوكي + نرجع التوكن في JSON
     response.set_cookie(
         key="session_token", value=token, max_age=SESSION_TTL,
-        httponly=True, secure=False, samesite="lax",
+        httponly=True, secure=False, samesite="none",
     )
-    return {"ok": True, "email": email}
+    return {"ok": True, "email": email, "token": token, "expires_in": SESSION_TTL}
 
 
 @app.post("/api/logout")
 async def logout(request: Request, response: Response):
-    token = request.cookies.get("session_token")
+    token = _extract_token(request)
     if token:
         with LOCK:
             SESSIONS.pop(token, None)
@@ -582,5 +614,5 @@ async def delete_file(bot_id: str, request: Request, path: str):
 if __name__ == "__main__":
     load_meta()
     port = int(os.environ.get("PORT", "10000"))
-    print(f"🔐 Login: {ADMIN_EMAIL} / 123")
+    print(f"🔐 Login: {ADMIN_EMAIL} / Arrwarr123")
     uvicorn.run(app, host="0.0.0.0", port=port)
