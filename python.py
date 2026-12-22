@@ -1,5 +1,5 @@
 # language: Python 3.11+
-# 🎯 بوت استضافة بايثون — نسخة مصححة
+# 🎯 بوت استضافة بايثون — كل شي في Neon
 
 import os
 import sys
@@ -13,6 +13,9 @@ import tempfile
 import html as html_mod
 import threading
 import psutil
+import psycopg2
+from psycopg2.extras import Json
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -27,17 +30,119 @@ from telegram.ext import (
 TOKEN    = os.environ.get("TOKEN", "8749323177:AAFAIUvrYaxulfHueUfPnikTGmF_A-to-SI")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7757241009"))
 
-ADMIN_IDS = [OWNER_ID]
+# 🔗 رابط Neon — بدّله برابطك
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
+    "postgresql://neondb_owner:npg_YCJ4kq5wHBWT@ep-aged-moon-bn0k41zd-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+)
 
-BASE_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
-BOTS_DIR = os.path.join(BASE_DIR, "hosted_bots")
-STATE_FILE = os.path.join(BASE_DIR, "state.json")
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
-LOGS_DIR = os.path.join(BASE_DIR, "logs")
-
+# ============================================================
+# 📁 مجلدات مؤقتة — تنمسح كل تشغيل
+# ============================================================
+RUNTIME_DIR = tempfile.mkdtemp(prefix="bot_host_")
+BOTS_DIR = os.path.join(RUNTIME_DIR, "hosted_bots")
+LOGS_DIR = os.path.join(RUNTIME_DIR, "logs")
 os.makedirs(BOTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 
+# ============================================================
+# 🗄️ قاعدة البيانات (Neon)
+# ============================================================
+def get_conn():
+    return psycopg2.connect(DATABASE_URL, sslmode='require')
+
+@contextmanager
+def db():
+    conn = get_conn()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+def init_db():
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value JSONB NOT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_files (
+                    id SERIAL PRIMARY KEY,
+                    bot_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    content BYTEA NOT NULL,
+                    is_dir BOOLEAN DEFAULT FALSE,
+                    UNIQUE(bot_id, path)
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_bot_files_bot_id
+                ON bot_files(bot_id)
+            """)
+        conn.commit()
+
+def kv_get(key, default=None):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM kv WHERE key = %s", (key,))
+            row = cur.fetchone()
+            return row[0] if row else default
+
+def kv_set(key, value):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO kv (key, value)
+                VALUES (%s, %s)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """, (key, Json(value)))
+        conn.commit()
+
+def file_save(bot_id, rel_path, content_bytes, is_dir=False):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO bot_files (bot_id, path, content, is_dir)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (bot_id, path) DO UPDATE
+                SET content = EXCLUDED.content,
+                    is_dir = EXCLUDED.is_dir
+            """, (bot_id, rel_path, psycopg2.Binary(content_bytes), is_dir))
+        conn.commit()
+
+def file_get(bot_id, rel_path):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT content FROM bot_files WHERE bot_id = %s AND path = %s AND is_dir = FALSE",
+                (bot_id, rel_path),
+            )
+            row = cur.fetchone()
+            return bytes(row[0]) if row else None
+
+def file_list(bot_id):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT path, is_dir FROM bot_files WHERE bot_id = %s ORDER BY path",
+                (bot_id,),
+            )
+            return cur.fetchall()
+
+def bot_delete_all(bot_id):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM bot_files WHERE bot_id = %s", (bot_id,))
+        conn.commit()
+
+init_db()
+
+# ============================================================
+# ⚙️ CONFIG
+# ============================================================
 DEFAULT_CONFIG = {
     "max_bots": 5,
     "max_size_mb": 50,
@@ -47,48 +152,33 @@ DEFAULT_CONFIG = {
 }
 
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r") as f:
-                cfg = json.load(f)
-            for k, v in DEFAULT_CONFIG.items():
-                cfg.setdefault(k, v)
-            if OWNER_ID not in cfg["allowed_uploaders"]:
-                cfg["allowed_uploaders"].insert(0, OWNER_ID)
-            return cfg
-        except Exception:
-            pass
-    return dict(DEFAULT_CONFIG)
+    cfg = kv_get("config", None) or dict(DEFAULT_CONFIG)
+    for k, v in DEFAULT_CONFIG.items():
+        cfg.setdefault(k, v)
+    if OWNER_ID not in cfg["allowed_uploaders"]:
+        cfg["allowed_uploaders"].insert(0, OWNER_ID)
+    return cfg
 
 def save_config(cfg):
-    tmp = CONFIG_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, CONFIG_FILE)
+    kv_set("config", cfg)
 
 config = load_config()
 
+# ============================================================
+# 📦 STATE
+# ============================================================
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"bots": {}}
+    return kv_get("state", {"bots": {}})
 
 def save_state(state):
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, indent=2)
-    os.replace(tmp, STATE_FILE)
+    kv_set("state", state)
 
 state = load_state()
 
 _BOT_LOCK = asyncio.Lock()
 
 # ============================================================
-# HELPERS
+# 🧰 HELPERS
 # ============================================================
 def bot_dir(bot_id):
     return os.path.join(BOTS_DIR, bot_id)
@@ -118,6 +208,39 @@ def safe_extract(zip_path, dest):
                 raise ValueError(f"zip slip detected: {member}")
         z.extractall(dest)
 
+def materialize_bot(bot_id):
+    """تنزيل ملفات البوت من Neon إلى المجلد المؤقت."""
+    dest = bot_dir(bot_id)
+    os.makedirs(dest, exist_ok=True)
+    for rel_path, is_dir in file_list(bot_id):
+        full = os.path.join(dest, rel_path)
+        if is_dir:
+            os.makedirs(full, exist_ok=True)
+        else:
+            parent = os.path.dirname(full)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            content = file_get(bot_id, rel_path)
+            if content is not None:
+                with open(full, "wb") as f:
+                    f.write(content)
+    return dest
+
+def snapshot_bot_to_db(bot_id, src_dir):
+    """رفع كل ملفات مجلد البوت إلى Neon."""
+    for root, dirs, files in os.walk(src_dir):
+        rel_root = os.path.relpath(root, src_dir)
+        if rel_root == ".":
+            rel_root = ""
+        for d in dirs:
+            rel = os.path.join(rel_root, d) if rel_root else d
+            file_save(bot_id, rel, b"", is_dir=True)
+        for f in files:
+            rel = os.path.join(rel_root, f) if rel_root else f
+            full = os.path.join(root, f)
+            with open(full, "rb") as fp:
+                file_save(bot_id, rel, fp.read(), is_dir=False)
+
 def is_running(bot_id):
     info = state["bots"].get(bot_id, {})
     pid = info.get("pid")
@@ -137,17 +260,29 @@ def is_running(bot_id):
         return False
 
 def start_bot_process(bot_id):
-    d = bot_dir(bot_id)
+    dest = materialize_bot(bot_id)
     main_file = bot_main_file(bot_id)
     if not main_file:
         return None, "لا يوجد ملف .py"
+
+    req = os.path.join(dest, "requirements.txt")
+    if os.path.exists(req):
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", req, "--quiet"],
+                cwd=dest, timeout=300,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
     try:
         log_path = bot_log_file(bot_id)
         with open(log_path, "ab") as log_fp:
             log_fp.write(f"\n\n===== STARTED {datetime.now().isoformat()} =====\n".encode())
             proc = subprocess.Popen(
                 [sys.executable, "-u", main_file],
-                cwd=d,
+                cwd=dest,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -211,7 +346,7 @@ def get_log_tail(bot_id, lines=50):
         return f"(خطأ: {e})"
 
 # ============================================================
-# AUTO-RESTART WATCHER
+# 🔄 AUTO-RESTART WATCHER
 # ============================================================
 async def auto_restart_watcher():
     while True:
@@ -231,7 +366,7 @@ async def auto_restart_watcher():
         await asyncio.sleep(config.get("restart_check_interval", 30))
 
 # ============================================================
-# KEYBOARDS
+# 🎛️ KEYBOARDS
 # ============================================================
 def btn(text, callback=None, url=None, style=None):
     kwargs = {"text": text}
@@ -299,7 +434,7 @@ def admins_kb():
     return InlineKeyboardMarkup(rows)
 
 # ============================================================
-# TEXTS
+# 📝 TEXTS
 # ============================================================
 def start_msg(uid):
     total = len(state["bots"])
@@ -321,7 +456,7 @@ def start_msg(uid):
     )
 
 # ============================================================
-# HANDLERS
+# 🎯 HANDLERS
 # ============================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -401,6 +536,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if is_running(bot_id):
                 stop_bot_process(bot_id)
             try:
+                bot_delete_all(bot_id)
                 shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
                 log = bot_log_file(bot_id)
                 if os.path.exists(log):
@@ -596,7 +732,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         cpu = psutil.cpu_percent(interval=0.2)
         ram = psutil.virtual_memory()
-        disk = psutil.disk_usage(BASE_DIR)
+        disk = psutil.disk_usage(RUNTIME_DIR)
         total = len(state["bots"])
         running = sum(1 for b in state["bots"] if is_running(b))
         txt = (
@@ -657,7 +793,7 @@ async def show_bots_list(q, action=None):
         pass
 
 # ============================================================
-# TEXT HANDLER
+# ✍️ TEXT HANDLER
 # ============================================================
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -726,7 +862,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 # ============================================================
-# FILE UPLOAD
+# 📤 FILE UPLOAD
 # ============================================================
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -793,29 +929,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r, _, fs in os.walk(dest) for f in fs
         ) / 1048576, 2)
 
-        req = os.path.join(dest, "requirements.txt")
-        if os.path.exists(req):
-            await status.edit_text("📦 جاري تثبيت المكتبات...")
-            pip_log = os.path.join(dest, "_pip.log")
-            try:
-                with open(pip_log, "wb") as pf:
-                    proc = subprocess.run(
-                        [sys.executable, "-m", "pip", "install", "-r", req, "--quiet"],
-                        cwd=dest, timeout=300,
-                        stdout=pf, stderr=subprocess.STDOUT,
-                    )
-                if proc.returncode != 0:
-                    with open(pip_log, "r", errors="ignore") as pf:
-                        tail = pf.read()[-400:]
-                    await status.edit_text(
-                        f"⚠️ فشل بعض المكتبات\n<pre>{html_mod.escape(tail)}</pre>",
-                        parse_mode="HTML")
-                    await asyncio.sleep(2)
-            except subprocess.TimeoutExpired:
-                await status.edit_text("⚠️ انتهت المهلة")
-            finally:
-                if os.path.exists(pip_log):
-                    os.remove(pip_log)
+        # 📦 رفع كل الملفات إلى Neon
+        await status.edit_text("☁️ جاري الرفع إلى قاعدة البيانات...")
+        snapshot_bot_to_db(bot_id, dest)
 
         state["bots"][bot_id] = {
             "uploaded_at": datetime.now().isoformat(),
@@ -834,7 +950,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ <b>تم الرفع!</b>\n\n"
             f"🆔 <code>{bot_id}</code>\n"
             f"📏 {size_mb} MB\n"
-            f"📄 {os.path.basename(main_file)}",
+            f"📄 {os.path.basename(main_file)}\n"
+            f"☁️ محفوظ في قاعدة البيانات",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [btn("▶️ تشغيل", callback=f"start:{bot_id}", style="success")],
@@ -845,7 +962,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"❌ خطأ: {html_mod.escape(str(e)[:100])}")
 
 # ============================================================
-# HEALTH CHECK SERVER
+# 🏥 HEALTH CHECK
 # ============================================================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -865,7 +982,7 @@ def start_health_server():
         print(f"⚠️ Health server failed: {e}")
 
 # ============================================================
-# MAIN
+# 🚀 MAIN
 # ============================================================
 async def post_init(app):
     try:
@@ -876,7 +993,7 @@ async def post_init(app):
 
 def main():
     print("=" * 50)
-    print("  🎯 Python Bot Hosting")
+    print("  🎯 Python Bot Hosting (Neon)")
     print("=" * 50)
     print(f"  Owner: {OWNER_ID}")
     print(f"  Bots:  {len(state['bots'])}")
