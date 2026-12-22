@@ -1,5 +1,5 @@
 # language: Python 3.11+
-# 🎯 بوت استضافة بايثون — نسخة جاهزة (توكن + ID مدمجين)
+# 🎯 بوت استضافة بايثون — نسخة مصححة
 
 import os
 import sys
@@ -22,14 +22,13 @@ from telegram.ext import (
 )
 
 # ============================================================
-# 🔑 الإعدادات المدمجة
+# 🔑 الإعدادات
 # ============================================================
-TOKEN    = "8749323177:AAFAIUvrYaxulfHueUfPnikTGmF_A-to-SI"
-OWNER_ID = 7757241009
+TOKEN    = os.environ.get("TOKEN", "8749323177:AAFAIUvrYaxulfHueUfPnikTGmF_A-to-SI")
+OWNER_ID = int(os.environ.get("OWNER_ID", "7757241009"))
 
 ADMIN_IDS = [OWNER_ID]
 
-# مجلد البيانات (تخزين البوتات والإعدادات)
 BASE_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 BOTS_DIR = os.path.join(BASE_DIR, "hosted_bots")
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
@@ -39,9 +38,6 @@ LOGS_DIR = os.path.join(BASE_DIR, "logs")
 os.makedirs(BOTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 
-# ============================================================
-# DEFAULT CONFIG
-# ============================================================
 DEFAULT_CONFIG = {
     "max_bots": 5,
     "max_size_mb": 50,
@@ -65,14 +61,13 @@ def load_config():
     return dict(DEFAULT_CONFIG)
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w") as f:
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_FILE)
 
 config = load_config()
 
-# ============================================================
-# STATE
-# ============================================================
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -90,9 +85,6 @@ def save_state(state):
 
 state = load_state()
 
-# ============================================================
-# LOCK
-# ============================================================
 _BOT_LOCK = asyncio.Lock()
 
 # ============================================================
@@ -108,11 +100,11 @@ def bot_main_file(bot_id):
     d = bot_dir(bot_id)
     if not os.path.isdir(d):
         return None
-    for candidate in ["bot.py", "main.py", "app.py"]:
+    for candidate in ["bot.py", "main.py", "app.py", "__main__.py"]:
         p = os.path.join(d, candidate)
         if os.path.exists(p):
             return p
-    for f in os.listdir(d):
+    for f in sorted(os.listdir(d)):
         if f.endswith(".py"):
             return os.path.join(d, f)
     return None
@@ -139,8 +131,9 @@ def is_running(bot_id):
             raise psutil.NoSuchProcess(pid)
         return True
     except (psutil.NoSuchProcess, psutil.AccessDenied):
-        state["bots"][bot_id]["pid"] = None
-        save_state(state)
+        if bot_id in state["bots"]:
+            state["bots"][bot_id]["pid"] = None
+            save_state(state)
         return False
 
 def start_bot_process(bot_id):
@@ -150,17 +143,16 @@ def start_bot_process(bot_id):
         return None, "لا يوجد ملف .py"
     try:
         log_path = bot_log_file(bot_id)
-        log_fp = open(log_path, "ab")
-        log_fp.write(f"\n\n===== STARTED {datetime.now().isoformat()} =====\n".encode())
-        proc = subprocess.Popen(
-            [sys.executable, "-u", main_file],
-            cwd=d,
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        log_fp.close()
+        with open(log_path, "ab") as log_fp:
+            log_fp.write(f"\n\n===== STARTED {datetime.now().isoformat()} =====\n".encode())
+            proc = subprocess.Popen(
+                [sys.executable, "-u", main_file],
+                cwd=d,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         return proc.pid, None
     except Exception as e:
         return None, str(e)[:100]
@@ -208,9 +200,12 @@ def get_log_tail(bot_id, lines=50):
     if not os.path.exists(path):
         return "(لا توجد سجلات)"
     try:
-        with open(path, "r", errors="ignore") as f:
-            content = f.read()
-        tail = "\n".join(content.split("\n")[-lines:])
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > 8192:
+                f.seek(-8192, os.SEEK_END)
+            data = f.read().decode("utf-8", errors="ignore")
+        tail = "\n".join(data.split("\n")[-lines:])
         return tail[-3500:] if len(tail) > 3500 else tail
     except Exception as e:
         return f"(خطأ: {e})"
@@ -218,7 +213,7 @@ def get_log_tail(bot_id, lines=50):
 # ============================================================
 # AUTO-RESTART WATCHER
 # ============================================================
-async def auto_restart_watcher(context):
+async def auto_restart_watcher():
     while True:
         try:
             if config.get("auto_restart", True):
@@ -461,6 +456,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("info:"):
+        if not admin:
+            await q.answer("🚫", show_alert=True); return
         bot_id = data[5:]
         info = state["bots"].get(bot_id)
         if not info:
@@ -799,20 +796,26 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         req = os.path.join(dest, "requirements.txt")
         if os.path.exists(req):
             await status.edit_text("📦 جاري تثبيت المكتبات...")
+            pip_log = os.path.join(dest, "_pip.log")
             try:
-                proc = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-r", req, "--quiet"],
-                    cwd=dest, timeout=300,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                )
+                with open(pip_log, "wb") as pf:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "pip", "install", "-r", req, "--quiet"],
+                        cwd=dest, timeout=300,
+                        stdout=pf, stderr=subprocess.STDOUT,
+                    )
                 if proc.returncode != 0:
-                    tail = proc.stdout.decode("utf-8", errors="ignore")[-400:]
+                    with open(pip_log, "r", errors="ignore") as pf:
+                        tail = pf.read()[-400:]
                     await status.edit_text(
                         f"⚠️ فشل بعض المكتبات\n<pre>{html_mod.escape(tail)}</pre>",
                         parse_mode="HTML")
                     await asyncio.sleep(2)
             except subprocess.TimeoutExpired:
                 await status.edit_text("⚠️ انتهت المهلة")
+            finally:
+                if os.path.exists(pip_log):
+                    os.remove(pip_log)
 
         state["bots"][bot_id] = {
             "uploaded_at": datetime.now().isoformat(),
@@ -865,7 +868,11 @@ def start_health_server():
 # MAIN
 # ============================================================
 async def post_init(app):
-    asyncio.create_task(auto_restart_watcher(app))
+    try:
+        await app.bot.delete_webhook(drop_pending_updates=True)
+    except Exception as e:
+        print(f"delete_webhook: {e}")
+    asyncio.create_task(auto_restart_watcher())
 
 def main():
     print("=" * 50)
