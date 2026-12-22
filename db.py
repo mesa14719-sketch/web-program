@@ -4,7 +4,11 @@ import psycopg2
 from psycopg2.extras import Json
 from contextlib import contextmanager
 
-DATABASE_URL = os.environ["postgresql://neondb_owner:npg_YCJ4kq5wHBWT@ep-aged-moon-bn0k41zd-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"]
+# ✅ الرابط مباشرة — أو من متغير البيئة إذا حبيت
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
+    "postgresql://neondb_owner:npg_YCJ4kq5wHBWT@ep-aged-moon-bn0k41zd-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+)
 
 def get_conn():
     return psycopg2.connect(DATABASE_URL, sslmode='require')
