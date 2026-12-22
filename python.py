@@ -1,5 +1,5 @@
 # language: Python 3.11+
-# 🎯 بوت استضافة بايثون — كل شي في Neon
+# 🎯 بوت استضافة بايثون — يثبت المكتبات تلقائياً
 
 import os
 import sys
@@ -30,14 +30,33 @@ from telegram.ext import (
 TOKEN    = os.environ.get("TOKEN", "8749323177:AAFAIUvrYaxulfHueUfPnikTGmF_A-to-SI")
 OWNER_ID = int(os.environ.get("OWNER_ID", "7757241009"))
 
-# 🔗 رابط Neon — بدّله برابطك
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://neondb_owner:npg_YCJ4kq5wHBWT@ep-aged-moon-bn0k41zd-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
 )
 
 # ============================================================
-# 📁 مجلدات مؤقتة — تنمسح كل تشغيل
+# 📚 المكتبات الافتراضية — تُثبت دائماً لكل بوت
+# ============================================================
+DEFAULT_PACKAGES = [
+    "telethon",
+    "python-telegram-bot",
+    "pyrogram",
+    "aiogram",
+    "requests",
+    "aiohttp",
+    "beautifulsoup4",
+    "lxml",
+    "pillow",
+    "psutil",
+    "python-dotenv",
+    "httpx",
+    "pytz",
+    "python-dateutil",
+]
+
+# ============================================================
+# 📁 مجلدات مؤقتة
 # ============================================================
 RUNTIME_DIR = tempfile.mkdtemp(prefix="bot_host_")
 BOTS_DIR = os.path.join(RUNTIME_DIR, "hosted_bots")
@@ -46,10 +65,16 @@ os.makedirs(BOTS_DIR, exist_ok=True)
 os.makedirs(LOGS_DIR, exist_ok=True)
 
 # ============================================================
-# 🗄️ قاعدة البيانات (Neon)
+# 🗄️ قاعدة البيانات
 # ============================================================
 def get_conn():
-    return psycopg2.connect(DATABASE_URL, sslmode='require')
+    return psycopg2.connect(
+        DATABASE_URL,
+        sslmode='require',
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+    )
 
 @contextmanager
 def db():
@@ -113,16 +138,6 @@ def file_save(bot_id, rel_path, content_bytes, is_dir=False):
             """, (bot_id, rel_path, psycopg2.Binary(content_bytes), is_dir))
         conn.commit()
 
-def file_get(bot_id, rel_path):
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT content FROM bot_files WHERE bot_id = %s AND path = %s AND is_dir = FALSE",
-                (bot_id, rel_path),
-            )
-            row = cur.fetchone()
-            return bytes(row[0]) if row else None
-
 def file_list(bot_id):
     with db() as conn:
         with conn.cursor() as cur:
@@ -164,9 +179,6 @@ def save_config(cfg):
 
 config = load_config()
 
-# ============================================================
-# 📦 STATE
-# ============================================================
 def load_state():
     return kv_get("state", {"bots": {}})
 
@@ -209,10 +221,17 @@ def safe_extract(zip_path, dest):
         z.extractall(dest)
 
 def materialize_bot(bot_id):
-    """تنزيل ملفات البوت من Neon إلى المجلد المؤقت."""
+    """تنزيل ملفات البوت من Neon في استعلام واحد."""
     dest = bot_dir(bot_id)
     os.makedirs(dest, exist_ok=True)
-    for rel_path, is_dir in file_list(bot_id):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT path, is_dir, content FROM bot_files WHERE bot_id = %s ORDER BY path",
+                (bot_id,),
+            )
+            rows = cur.fetchall()
+    for rel_path, is_dir, content in rows:
         full = os.path.join(dest, rel_path)
         if is_dir:
             os.makedirs(full, exist_ok=True)
@@ -220,10 +239,9 @@ def materialize_bot(bot_id):
             parent = os.path.dirname(full)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            content = file_get(bot_id, rel_path)
-            if content is not None:
+            if content:
                 with open(full, "wb") as f:
-                    f.write(content)
+                    f.write(bytes(content))
     return dest
 
 def snapshot_bot_to_db(bot_id, src_dir):
@@ -259,22 +277,104 @@ def is_running(bot_id):
             save_state(state)
         return False
 
+# ============================================================
+# 📦 تثبيت المكتبات
+# ============================================================
+def install_packages(dest, packages):
+    """تثبيت قائمة مكتبات في بيئة Python الحالية."""
+    if not packages:
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *packages],
+            cwd=dest, timeout=600,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        return proc.returncode == 0, proc.stdout.decode("utf-8", errors="ignore")[-500:]
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except Exception as e:
+        return False, str(e)[:200]
+
+def install_bot_requirements(dest):
+    """تثبيت مكتبات البوت من requirements.txt إن وجدت."""
+    req = os.path.join(dest, "requirements.txt")
+    if not os.path.exists(req):
+        return False, "no requirements.txt"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", req, "--quiet", "--no-cache-dir"],
+            cwd=dest, timeout=600,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        return proc.returncode == 0, proc.stdout.decode("utf-8", errors="ignore")[-500:]
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except Exception as e:
+        return False, str(e)[:200]
+
+def extract_imports_from_py(file_path):
+    """استخراج أسماء المكتبات من استيرادات ملف .py."""
+    imports = set()
+    try:
+        with open(file_path, "r", errors="ignore") as f:
+            content = f.read()
+        for match in re.finditer(r'^\s*(?:from\s+([a-zA-Z0-9_]+)|import\s+([a-zA-Z0-9_]+))', content, re.MULTILINE):
+            mod = match.group(1) or match.group(2)
+            if mod and mod not in ("os", "sys", "re", "json", "time", "datetime", "random",
+                                   "subprocess", "threading", "asyncio", "logging", "math",
+                                   "typing", "pathlib", "shutil", "tempfile", "base64",
+                                   "hashlib", "uuid", "collections", "itertools", "functools",
+                                   "sqlite3", "csv", "io", "html", "urllib", "http", "socket",
+                                   "struct", "pickle", "copy", "glob", "traceback", "warnings",
+                                   "contextlib", "queue", "signal", "gc", "inspect", "ast"):
+                imports.add(mod)
+    except Exception:
+        pass
+    return imports
+
 def start_bot_process(bot_id):
     dest = materialize_bot(bot_id)
     main_file = bot_main_file(bot_id)
     if not main_file:
         return None, "لا يوجد ملف .py"
 
-    req = os.path.join(dest, "requirements.txt")
-    if os.path.exists(req):
-        try:
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-r", req, "--quiet"],
-                cwd=dest, timeout=300,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
+    # 1️⃣ تثبيت المكتبات الافتراضية أولاً
+    install_packages(dest, DEFAULT_PACKAGES)
+
+    # 2️⃣ تثبيت requirements.txt إذا موجود
+    if os.path.exists(os.path.join(dest, "requirements.txt")):
+        install_bot_requirements(dest)
+
+    # 3️⃣ فحص استيرادات البوت وتثبيت أي مكتبة ناقصة
+    try:
+        needed = extract_imports_from_py(main_file)
+        # تجاهل المكتبات المثبتة مسبقاً
+        already = set(p.lower() for p in DEFAULT_PACKAGES)
+        missing = [m for m in needed if m.lower() not in already]
+        if missing:
+            # map أسماء الاستيراد الشائعة إلى أسماء الحزم
+            PACKAGE_MAP = {
+                "telebot": "pyTelegramBotAPI",
+                "telegram": "python-telegram-bot",
+                "PIL": "Pillow",
+                "bs4": "beautifulsoup4",
+                "yaml": "PyYAML",
+                "dotenv": "python-dotenv",
+                "sklearn": "scikit-learn",
+                "cv2": "opencv-python",
+                "Cryptodome": "pycryptodome",
+                "Crypto": "pycryptodome",
+                "jwt": "PyJWT",
+                "dateutil": "python-dateutil",
+                "pytz": "pytz",
+                "requests": "requests",
+                "aiohttp": "aiohttp",
+            }
+            to_install = [PACKAGE_MAP.get(m, m) for m in missing]
+            install_packages(dest, to_install)
+    except Exception:
+        pass
 
     try:
         log_path = bot_log_file(bot_id)
@@ -929,7 +1029,6 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r, _, fs in os.walk(dest) for f in fs
         ) / 1048576, 2)
 
-        # 📦 رفع كل الملفات إلى Neon
         await status.edit_text("☁️ جاري الرفع إلى قاعدة البيانات...")
         snapshot_bot_to_db(bot_id, dest)
 
@@ -993,7 +1092,7 @@ async def post_init(app):
 
 def main():
     print("=" * 50)
-    print("  🎯 Python Bot Hosting (Neon)")
+    print("  🎯 Python Bot Hosting (Neon + Auto-Install)")
     print("=" * 50)
     print(f"  Owner: {OWNER_ID}")
     print(f"  Bots:  {len(state['bots'])}")
