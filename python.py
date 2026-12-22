@@ -1,5 +1,5 @@
 # language: Python 3.11+
-# 🎯 بوت استضافة بايثون — يثبت المكتبات تلقائياً
+# 🎯 بوت استضافة بايثون — Webhook mode (Render) + Auto-Install
 
 import os
 import sys
@@ -16,7 +16,6 @@ import psutil
 import psycopg2
 from psycopg2.extras import Json
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -35,8 +34,11 @@ DATABASE_URL = os.environ.get(
     "postgresql://neondb_owner:npg_YCJ4kq5wHBWT@ep-aged-moon-bn0k41zd-pooler.c-10.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
 )
 
+PORT = int(os.environ.get("PORT", 10000))
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL")  # يضبطه Render تلقائياً
+
 # ============================================================
-# 📚 المكتبات الافتراضية — تُثبت دائماً لكل بوت
+# 📚 المكتبات الافتراضية
 # ============================================================
 DEFAULT_PACKAGES = [
     "telethon",
@@ -221,7 +223,6 @@ def safe_extract(zip_path, dest):
         z.extractall(dest)
 
 def materialize_bot(bot_id):
-    """تنزيل ملفات البوت من Neon في استعلام واحد."""
     dest = bot_dir(bot_id)
     os.makedirs(dest, exist_ok=True)
     with db() as conn:
@@ -245,7 +246,6 @@ def materialize_bot(bot_id):
     return dest
 
 def snapshot_bot_to_db(bot_id, src_dir):
-    """رفع كل ملفات مجلد البوت إلى Neon."""
     for root, dirs, files in os.walk(src_dir):
         rel_root = os.path.relpath(root, src_dir)
         if rel_root == ".":
@@ -281,7 +281,6 @@ def is_running(bot_id):
 # 📦 تثبيت المكتبات
 # ============================================================
 def install_packages(dest, packages):
-    """تثبيت قائمة مكتبات في بيئة Python الحالية."""
     if not packages:
         return True, ""
     try:
@@ -297,7 +296,6 @@ def install_packages(dest, packages):
         return False, str(e)[:200]
 
 def install_bot_requirements(dest):
-    """تثبيت مكتبات البوت من requirements.txt إن وجدت."""
     req = os.path.join(dest, "requirements.txt")
     if not os.path.exists(req):
         return False, "no requirements.txt"
@@ -314,7 +312,6 @@ def install_bot_requirements(dest):
         return False, str(e)[:200]
 
 def extract_imports_from_py(file_path):
-    """استخراج أسماء المكتبات من استيرادات ملف .py."""
     imports = set()
     try:
         with open(file_path, "r", errors="ignore") as f:
@@ -339,21 +336,16 @@ def start_bot_process(bot_id):
     if not main_file:
         return None, "لا يوجد ملف .py"
 
-    # 1️⃣ تثبيت المكتبات الافتراضية أولاً
     install_packages(dest, DEFAULT_PACKAGES)
 
-    # 2️⃣ تثبيت requirements.txt إذا موجود
     if os.path.exists(os.path.join(dest, "requirements.txt")):
         install_bot_requirements(dest)
 
-    # 3️⃣ فحص استيرادات البوت وتثبيت أي مكتبة ناقصة
     try:
         needed = extract_imports_from_py(main_file)
-        # تجاهل المكتبات المثبتة مسبقاً
         already = set(p.lower() for p in DEFAULT_PACKAGES)
         missing = [m for m in needed if m.lower() not in already]
         if missing:
-            # map أسماء الاستيراد الشائعة إلى أسماء الحزم
             PACKAGE_MAP = {
                 "telebot": "pyTelegramBotAPI",
                 "telegram": "python-telegram-bot",
@@ -1061,27 +1053,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"❌ خطأ: {html_mod.escape(str(e)[:100])}")
 
 # ============================================================
-# 🏥 HEALTH CHECK
-# ============================================================
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-    def log_message(self, *args):
-        pass
-
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    try:
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        print(f"✅ Health check on :{port}")
-    except Exception as e:
-        print(f"⚠️ Health server failed: {e}")
-
-# ============================================================
-# 🚀 MAIN
+# 🚀 MAIN — WEBHOOK MODE
 # ============================================================
 async def post_init(app):
     try:
@@ -1092,14 +1064,14 @@ async def post_init(app):
 
 def main():
     print("=" * 50)
-    print("  🎯 Python Bot Hosting (Neon + Auto-Install)")
+    print("  🎯 Python Bot Hosting (Neon + Webhook)")
     print("=" * 50)
     print(f"  Owner: {OWNER_ID}")
     print(f"  Bots:  {len(state['bots'])}")
     print(f"  Admins: {config.get('allowed_uploaders', [])}")
+    print(f"  RENDER_URL: {RENDER_URL}")
+    print(f"  PORT: {PORT}")
     print("=" * 50)
-
-    start_health_server()
 
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
@@ -1109,8 +1081,21 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    print("🚀 Running...")
-    app.run_polling(drop_pending_updates=True)
+    if RENDER_URL:
+        # ✅ Webhook mode — Render production
+        webhook_url = f"{RENDER_URL}/webhook"
+        print(f"🚀 Starting webhook on {webhook_url}")
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path="/webhook",
+            webhook_url=webhook_url,
+            drop_pending_updates=True,
+        )
+    else:
+        # ✅ Polling mode — local development
+        print("🚀 Starting polling (no RENDER_EXTERNAL_URL)")
+        app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
